@@ -28,6 +28,7 @@ class Insta360CameraController(private val context: Context) {
     private var methodChannel: MethodChannel? = null
     private var isConnected = false
     private var isRecording = false
+    private var isLivePreviewOpen = false
     private var boundWifiNetwork: Network? = null
     private var lastVideoPath: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -47,6 +48,7 @@ class Insta360CameraController(private val context: Context) {
                     notifyFlutter("onCameraConnected", null)
                     updateCameraInfo()
                 } else {
+                    closeLivePreview()
                     notifyFlutter("onCameraDisconnected", null)
                 }
             }
@@ -158,12 +160,14 @@ class Insta360CameraController(private val context: Context) {
                         Log.d(TAG, "Recording starting")
                         isRecording = true
                         notifyFlutter("onRecordingStarted", null)
+                        openLivePreview()
                     }
 
                     override fun onCaptureWorking() {
                         Log.d(TAG, "Recording working")
                         isRecording = true
                         notifyFlutter("onRecordingStarted", null)
+                        openLivePreview()
                     }
 
                     override fun onCaptureTimeChanged(captureTime: Long) {
@@ -177,6 +181,7 @@ class Insta360CameraController(private val context: Context) {
                     override fun onCaptureFinish(paths: Array<out String>?) {
                         Log.d(TAG, "Recording finished: ${paths?.joinToString()}")
                         isRecording = false
+                        closeLivePreview()
                         lastVideoPath = paths?.lastOrNull()
                         notifyFlutter("onRecordingStopped", null)
                         notifyFlutter("onLastVideoReady", lastVideoPath)
@@ -185,6 +190,8 @@ class Insta360CameraController(private val context: Context) {
                     override fun onCaptureError(errorCode: Int) {
                         Log.e(TAG, "Recording failed: $errorCode")
                         isRecording = false
+                        isLivePreviewOpen = false
+                        closeLivePreview()
                         notifyFlutter("onRecordingError", errorCode)
                     }
                 })
@@ -217,6 +224,7 @@ class Insta360CameraController(private val context: Context) {
         try {
             CameraManager.getInstance().getPrimaryActiveCamera(false)?.stopNormalRecord(ByteArray(0))
                 ?: cameraManager.stopNormalRecord()
+            closeLivePreview()
             result.success(true)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to stop recording", e)
@@ -297,6 +305,21 @@ class Insta360CameraController(private val context: Context) {
             }
         }.start()
     }
+
+    fun openLivePreview(result: MethodChannel.Result) {
+        if (!isConnected) {
+            result.error("NOT_CONNECTED", "Camera is not connected", null)
+            return
+        }
+
+        openLivePreview()
+        result.success(true)
+    }
+
+    fun closeLivePreview(result: MethodChannel.Result) {
+        closeLivePreview()
+        result.success(true)
+    }
     
     private fun updateCameraInfo() {
         try {
@@ -335,6 +358,29 @@ class Insta360CameraController(private val context: Context) {
         )
 
         activeCamera.startNormalRecord()
+    }
+
+    private fun openLivePreview() {
+        if (isLivePreviewOpen) {
+            return
+        }
+
+        isLivePreviewOpen = true
+        mainHandler.post {
+            val intent = Intent(context, LiveCameraPreviewActivity::class.java).apply {
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            context.startActivity(intent)
+        }
+    }
+
+    private fun closeLivePreview() {
+        isLivePreviewOpen = false
+        mainHandler.post {
+            LiveCameraPreviewActivity.closeActivePreview()
+        }
     }
 
     private fun findLatestVideoUrl(): String? {
@@ -420,6 +466,7 @@ class Insta360CameraController(private val context: Context) {
             if (isRecording) {
                 cameraManager.stopNormalRecord()
             }
+            closeLivePreview()
             if (isConnected) {
                 cameraManager.closeCamera()
             }

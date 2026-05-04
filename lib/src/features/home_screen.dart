@@ -207,6 +207,7 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
 
     try {
       await platform.invokeMethod('stopRecording');
+      await platform.invokeMethod('closeLivePreview');
     } on PlatformException catch (e) {
       _showSnackBar('Failed to stop recording: ${e.message}');
     }

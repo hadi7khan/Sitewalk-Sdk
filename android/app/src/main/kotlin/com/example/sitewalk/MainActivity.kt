@@ -58,6 +58,12 @@ class MainActivity: FlutterActivity() {
                 "previewLastVideo" -> {
                     cameraController.previewLastVideo(result)
                 }
+                "openLivePreview" -> {
+                    cameraController.openLivePreview(result)
+                }
+                "closeLivePreview" -> {
+                    cameraController.closeLivePreview(result)
+                }
                 else -> {
                     result.notImplemented()
                 }

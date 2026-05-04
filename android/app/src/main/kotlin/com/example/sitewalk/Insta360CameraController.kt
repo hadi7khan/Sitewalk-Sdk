@@ -1,0 +1,471 @@
+package com.example.sitewalk
+
+import android.app.Activity
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import com.arashivision.insta360.basecamera.camera.CameraManager
+import com.arashivision.insta360.basecamera.camera.ICameraController
+import com.arashivision.sdkcamera.InstaCameraSDK
+import com.arashivision.sdkcamera.camera.InstaCameraManager
+import com.arashivision.sdkcamera.camera.callback.ICameraChangedCallback
+import com.arashivision.sdkcamera.camera.callback.ICaptureStatusListener
+import com.arashivision.sdkcamera.camera.model.CaptureMode
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+
+class Insta360CameraController(private val context: Context) {
+    
+    private val TAG = "Insta360Controller"
+    private var methodChannel: MethodChannel? = null
+    private var isConnected = false
+    private var isRecording = false
+    private var boundWifiNetwork: Network? = null
+    private var lastVideoPath: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val cameraManager: InstaCameraManager by lazy { InstaCameraManager.getInstance() }
+    
+    fun setMethodChannel(channel: MethodChannel) {
+        methodChannel = channel
+    }
+    
+    init {
+        val application = context.applicationContext as Application
+        InstaCameraSDK.init(application)
+        cameraManager.registerCameraChangedCallback(object : ICameraChangedCallback {
+            override fun onCameraStatusChanged(enabled: Boolean, connectType: Int) {
+                isConnected = enabled
+                if (enabled) {
+                    notifyFlutter("onCameraConnected", null)
+                    updateCameraInfo()
+                } else {
+                    notifyFlutter("onCameraDisconnected", null)
+                }
+            }
+
+            override fun onCameraConnectError(errorCode: Int) {
+                Log.e(TAG, "Camera connection error: $errorCode")
+                notifyFlutter("onCameraConnectionError", errorCode)
+            }
+
+            override fun onCameraBatteryUpdate(batteryLevel: Int, isCharging: Boolean) {
+                notifyFlutter("onBatteryUpdate", batteryLevel)
+            }
+
+            override fun onCameraSDCardStateChanged(isMounted: Boolean) {
+                Log.d(TAG, "SD Card state: $isMounted")
+            }
+        })
+    }
+    
+    fun connectCamera(result: MethodChannel.Result) {
+        try {
+            val wifiBound = bindProcessToWifi()
+            if (!wifiBound) {
+                result.error(
+                    "WIFI_NOT_AVAILABLE",
+                    "No active Wi-Fi network found. Connect to the camera Wi-Fi and turn off mobile data/VPN if Android keeps routing around it.",
+                    null
+                )
+                return
+            }
+
+            // Open camera via WiFi or Bluetooth
+            cameraManager.apply {
+                // First try to open via WiFi
+                openCamera(InstaCameraManager.CONNECT_TYPE_WIFI)
+                
+                // Or try Bluetooth if WiFi fails
+                // openCamera(InstaCameraManager.CONNECT_TYPE_BLUETOOTH)
+            }
+            result.success(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to connect camera", e)
+            result.error("CONNECTION_FAILED", e.message, null)
+        }
+    }
+    
+    fun disconnectCamera(result: MethodChannel.Result) {
+        try {
+            cameraManager.closeCamera()
+            unbindProcessNetwork()
+            isConnected = false
+            result.success(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to disconnect camera", e)
+            result.error("DISCONNECTION_FAILED", e.message, null)
+        }
+    }
+    
+    fun takePicture(result: MethodChannel.Result) {
+        if (!isConnected) {
+            result.error("NOT_CONNECTED", "Camera is not connected", null)
+            return
+        }
+        
+        try {
+            cameraManager.apply {
+                // Set capture status listener
+                setCaptureStatusListener(object : ICaptureStatusListener {
+                    override fun onCaptureStarting() {
+                        Log.d(TAG, "Capture starting")
+                    }
+                    
+                    override fun onCaptureFinish(paths: Array<out String>?) {
+                        Log.d(TAG, "Capture finished: ${paths?.joinToString()}")
+                        result.success(true)
+                    }
+
+                    override fun onCaptureError(errorCode: Int) {
+                        Log.e(TAG, "Capture failed: $errorCode")
+                        result.error("CAPTURE_FAILED", "Failed to capture photo: $errorCode", null)
+                    }
+                })
+                
+                // Take picture
+                startNormalCapture()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to take picture", e)
+            result.error("CAPTURE_ERROR", e.message, null)
+        }
+    }
+    
+    fun startRecording(result: MethodChannel.Result) {
+        if (!isConnected) {
+            result.error("NOT_CONNECTED", "Camera is not connected", null)
+            return
+        }
+        
+        if (isRecording) {
+            result.error("ALREADY_RECORDING", "Recording is already in progress", null)
+            return
+        }
+        
+        try {
+            Log.d(TAG, "Switching camera to video mode before recording")
+            cameraManager.apply {
+                setCaptureStatusListener(object : ICaptureStatusListener {
+                    override fun onCaptureStarting() {
+                        Log.d(TAG, "Recording starting")
+                        isRecording = true
+                        notifyFlutter("onRecordingStarted", null)
+                    }
+
+                    override fun onCaptureWorking() {
+                        Log.d(TAG, "Recording working")
+                        isRecording = true
+                        notifyFlutter("onRecordingStarted", null)
+                    }
+
+                    override fun onCaptureTimeChanged(captureTime: Long) {
+                        if (!isRecording) {
+                            isRecording = true
+                            notifyFlutter("onRecordingStarted", null)
+                        }
+                        notifyFlutter("onRecordingTimeChanged", captureTime)
+                    }
+                    
+                    override fun onCaptureFinish(paths: Array<out String>?) {
+                        Log.d(TAG, "Recording finished: ${paths?.joinToString()}")
+                        isRecording = false
+                        lastVideoPath = paths?.lastOrNull()
+                        notifyFlutter("onRecordingStopped", null)
+                        notifyFlutter("onLastVideoReady", lastVideoPath)
+                    }
+
+                    override fun onCaptureError(errorCode: Int) {
+                        Log.e(TAG, "Recording failed: $errorCode")
+                        isRecording = false
+                        notifyFlutter("onRecordingError", errorCode)
+                    }
+                })
+
+                setCaptureMode(CaptureMode.RECORD_NORMAL, object : ICameraController.ISetOptionsCallback {
+                    override fun onSetOptionsResult(errorCode: Int) {
+                        if (errorCode == 0) {
+                            Log.d(TAG, "Video mode set, starting normal record")
+                            startNormalRecordOnActiveCamera()
+                        } else {
+                            Log.e(TAG, "Failed to set video mode: $errorCode")
+                            notifyFlutter("onRecordingError", errorCode)
+                        }
+                    }
+                })
+            }
+            result.success(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start recording", e)
+            result.error("RECORDING_ERROR", e.message, null)
+        }
+    }
+    
+    fun stopRecording(result: MethodChannel.Result) {
+        if (!isRecording) {
+            result.error("NOT_RECORDING", "No recording in progress", null)
+            return
+        }
+        
+        try {
+            CameraManager.getInstance().getPrimaryActiveCamera(false)?.stopNormalRecord(ByteArray(0))
+                ?: cameraManager.stopNormalRecord()
+            result.success(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to stop recording", e)
+            result.error("STOP_RECORDING_ERROR", e.message, null)
+        }
+    }
+    
+    fun switchMode(mode: String?, result: MethodChannel.Result) {
+        if (!isConnected) {
+            result.error("NOT_CONNECTED", "Camera is not connected", null)
+            return
+        }
+        
+        try {
+            val captureMode = when (mode) {
+                "Photo" -> CaptureMode.CAPTURE_NORMAL
+                "Video" -> CaptureMode.RECORD_NORMAL
+                "Timelapse" -> CaptureMode.TIMELAPSE
+                else -> CaptureMode.CAPTURE_NORMAL
+            }
+            
+            cameraManager.setCaptureMode(captureMode)
+            result.success(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to switch mode", e)
+            result.error("MODE_SWITCH_ERROR", e.message, null)
+        }
+    }
+    
+    fun getCameraInfo(result: MethodChannel.Result) {
+        if (!isConnected) {
+            result.error("NOT_CONNECTED", "Camera is not connected", null)
+            return
+        }
+        
+        try {
+            val info = mutableMapOf<String, String>()
+            
+            cameraManager.apply {
+                val batteryLevel = cameraCurrentBatteryLevel
+                val freeSpace = cameraStorageFreeSpace
+                
+                info["battery"] = "$batteryLevel%"
+                val freeGB = freeSpace / 1024.0 / 1024.0 / 1024.0
+                info["storage"] = String.format("%.2f GB free", freeGB)
+            }
+            
+            result.success(info)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to get camera info", e)
+            result.error("INFO_ERROR", e.message, null)
+        }
+    }
+
+    fun previewLastVideo(result: MethodChannel.Result) {
+        if (!isConnected) {
+            result.error("NOT_CONNECTED", "Camera is not connected", null)
+            return
+        }
+
+        val videoUrl = findLatestVideoUrl()
+        if (videoUrl == null) {
+            result.error("NO_VIDEO", "No recorded video URL found on the camera yet", null)
+            return
+        }
+
+        result.success(true)
+        notifyFlutter("onPreviewStatus", "Downloading preview...")
+
+        Thread {
+            try {
+                val previewFile = downloadVideoForPreview(videoUrl)
+                openVideoFile(previewFile)
+                notifyFlutter("onPreviewStatus", "Preview ready")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to preview video", e)
+                notifyFlutter("onPreviewError", e.message ?: "Failed to preview video")
+            }
+        }.start()
+    }
+    
+    private fun updateCameraInfo() {
+        try {
+            val batteryLevel = cameraManager.cameraCurrentBatteryLevel
+            notifyFlutter("onBatteryUpdate", batteryLevel)
+            
+            val freeGB = cameraManager.cameraStorageFreeSpace / 1024.0 / 1024.0 / 1024.0
+            notifyFlutter("onStorageUpdate", String.format("%.2f GB", freeGB))
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to update camera info", e)
+        }
+    }
+
+    private fun notifyFlutter(method: String, arguments: Any?) {
+        mainHandler.post {
+            methodChannel?.invokeMethod(method, arguments)
+        }
+    }
+
+    private fun startNormalRecordOnActiveCamera() {
+        val activeCamera = CameraManager.getInstance().getPrimaryActiveCamera(false)
+
+        if (activeCamera == null) {
+            Log.e(TAG, "No active base camera found, falling back to InstaCameraManager.startNormalRecord")
+            cameraManager.startNormalRecord()
+            return
+        }
+
+        Log.d(
+            TAG,
+            "Record readiness: canRecord=${activeCamera.canRecord()}, " +
+                "isIdle=${activeCamera.isIdle()}, " +
+                "isCameraBusy=${activeCamera.isCameraBusy()}, " +
+                "captureType=${activeCamera.captureType}, " +
+                "captureStatus=${activeCamera.captureStatus}"
+        )
+
+        activeCamera.startNormalRecord()
+    }
+
+    private fun findLatestVideoUrl(): String? {
+        if (lastVideoPath != null) {
+            val lastPath = lastVideoPath!!
+            if (lastPath.startsWith("http://") || lastPath.startsWith("https://")) {
+                Log.d(TAG, "Using last recorded video URL: $lastPath")
+                return lastPath
+            }
+
+            if (lastPath.startsWith("/DCIM")) {
+                val url = buildCameraUrl(lastPath)
+                Log.d(TAG, "Using last recorded video path: $url")
+                return url
+            }
+        }
+
+        val urls = cameraManager.getAllUrlListIncludeRecording()
+        Log.d(TAG, "Camera media urls: ${urls.joinToString()}")
+
+        if (lastVideoPath != null) {
+            val lastPathName = lastVideoPath!!.substringAfterLast("/")
+            val exactMatch = urls.lastOrNull { it.contains(lastPathName, ignoreCase = true) }
+            if (exactMatch != null) {
+                return exactMatch
+            }
+        }
+
+        return urls.lastOrNull {
+            val lower = it.lowercase()
+            lower.contains(".mp4") || lower.contains(".insv") || lower.contains(".mov")
+        }?.let { urlOrPath ->
+            if (urlOrPath.startsWith("http://") || urlOrPath.startsWith("https://")) {
+                urlOrPath
+            } else {
+                buildCameraUrl(urlOrPath)
+            }
+        }
+    }
+
+    private fun buildCameraUrl(path: String): String {
+        val prefix = cameraManager.cameraHttpPrefix.trimEnd('/')
+        val normalizedPath = if (path.startsWith("/")) path else "/$path"
+        return "$prefix$normalizedPath"
+    }
+
+    private fun downloadVideoForPreview(videoUrl: String): File {
+        val previewDir = File(context.cacheDir, "previews")
+        previewDir.mkdirs()
+
+        val fileName = videoUrl.substringBefore("?").substringAfterLast("/").ifBlank {
+            "insta360-preview.mp4"
+        }
+        val outputFile = File(previewDir, fileName)
+
+        val connection = URL(videoUrl).openConnection() as HttpURLConnection
+        connection.connectTimeout = 15000
+        connection.readTimeout = 60000
+        connection.inputStream.use { input ->
+            outputFile.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        }
+        connection.disconnect()
+
+        return outputFile
+    }
+
+    private fun openVideoFile(file: File) {
+        val intent = Intent(context, PanoramaVideoPreviewActivity::class.java).apply {
+            putExtra(PanoramaVideoPreviewActivity.EXTRA_VIDEO_PATH, file.absolutePath)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        mainHandler.post {
+            context.startActivity(intent)
+        }
+    }
+    
+    fun cleanup() {
+        try {
+            if (isRecording) {
+                cameraManager.stopNormalRecord()
+            }
+            if (isConnected) {
+                cameraManager.closeCamera()
+            }
+            unbindProcessNetwork()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error during cleanup", e)
+        }
+    }
+
+    private fun bindProcessToWifi(): Boolean {
+        val connectivityManager =
+            context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+        val wifiNetwork = connectivityManager.allNetworks.firstOrNull { network ->
+            val capabilities = connectivityManager.getNetworkCapabilities(network)
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+
+        if (wifiNetwork == null) {
+            Log.e(TAG, "No Wi-Fi network available for camera connection")
+            notifyFlutter("onCameraConnectionStatus", "No Wi-Fi network available")
+            return false
+        }
+
+        val bound = connectivityManager.bindProcessToNetwork(wifiNetwork)
+        if (bound) {
+            boundWifiNetwork = wifiNetwork
+            Log.d(TAG, "Bound app process to Wi-Fi network for camera connection")
+            notifyFlutter("onCameraConnectionStatus", "Using Wi-Fi network for camera connection")
+        } else {
+            Log.e(TAG, "Failed to bind app process to Wi-Fi network")
+            notifyFlutter("onCameraConnectionStatus", "Failed to use Wi-Fi network")
+        }
+
+        return bound
+    }
+
+    private fun unbindProcessNetwork() {
+        if (boundWifiNetwork == null) {
+            return
+        }
+
+        val connectivityManager =
+            context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        connectivityManager.bindProcessToNetwork(null)
+        boundWifiNetwork = null
+        Log.d(TAG, "Cleared app process network binding")
+    }
+}

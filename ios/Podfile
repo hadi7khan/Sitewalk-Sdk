@@ -1,5 +1,4 @@
-# Uncomment this line to define a global platform for your project
-# platform :ios, '13.0'
+platform :ios, '13.0'
 
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
@@ -30,6 +29,13 @@ flutter_ios_podfile_setup
 target 'Runner' do
   use_frameworks!
 
+  insta360_frameworks = Dir.glob(File.join(__dir__, 'Insta360SDK', 'Frameworks', '*.xcframework'))
+  if insta360_frameworks.any?
+    pod 'Insta360SDK', :path => 'Insta360SDK'
+  else
+    Pod::UI.warn 'Insta360 iOS SDK frameworks not found. Copy them to ios/Insta360SDK/Frameworks to enable native camera control.'
+  end
+
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
   target 'RunnerTests' do
     inherit! :search_paths
@@ -39,5 +45,9 @@ end
 post_install do |installer|
   installer.pods_project.targets.each do |target|
     flutter_additional_ios_build_settings(target)
+    target.build_configurations.each do |config|
+      config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] ||= ['$(inherited)']
+      config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] << 'TO_B_SDK=1'
+    end
   end
 end

@@ -1,0 +1,5 @@
+FCP Commit: e5fe3ad2118bd7950c7ed71727a563665ab1197e
+BMG Commit: 5b2969bfdc64db93db25dacde50bf6ef6c839d79
+RDA Commit: d584efea11
+EXPORTER Commit: 9dc966c502317ec088d8fd38bb00cd673f3850aa
+INSCOREMEDIA TAG: a49646c9d8 feat: 修改inscoremedia工程，适配tob端打包

@@ -38,6 +38,10 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 
@@ -59,6 +63,7 @@ flutter {
 dependencies {
     implementation("com.arashivision.sdk:sdkcamera:1.8.2_build_04")
     implementation("com.arashivision.sdk:sdkmedia:1.8.2_build_04")
+    implementation("com.google.ar:core:1.45.0")
 }
 
 configurations.configureEach {

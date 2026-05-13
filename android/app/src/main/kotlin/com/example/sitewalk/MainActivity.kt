@@ -14,6 +14,7 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.example.sitewalk/camera"
     private lateinit var cameraController: Insta360CameraController
+    private lateinit var trajectoryController: TrajectoryController
     private val PERMISSION_REQUEST_CODE = 100
     private var pendingConnectResult: MethodChannel.Result? = null
     
@@ -21,6 +22,7 @@ class MainActivity: FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         
         cameraController = Insta360CameraController(this)
+        trajectoryController = TrajectoryController(this)
         
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
@@ -64,6 +66,21 @@ class MainActivity: FlutterActivity() {
                 "closeLivePreview" -> {
                     cameraController.closeLivePreview(result)
                 }
+                "startTrajectorySession" -> {
+                    val arguments = call.arguments as? Map<String, Any?>
+                    cameraController.setSuppressLivePreview(true)
+                    trajectoryController.start(arguments, result)
+                }
+                "stopTrajectorySession" -> {
+                    cameraController.setSuppressLivePreview(false)
+                    trajectoryController.stop(result)
+                }
+                "getLastTrajectory" -> {
+                    trajectoryController.getLastTrajectory(result)
+                }
+                "exportLastTrajectory" -> {
+                    trajectoryController.exportLastTrajectory(result)
+                }
                 else -> {
                     result.notImplemented()
                 }
@@ -71,6 +88,9 @@ class MainActivity: FlutterActivity() {
         }
         
         cameraController.setMethodChannel(
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        )
+        trajectoryController.setMethodChannel(
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
         )
     }
@@ -90,6 +110,10 @@ class MainActivity: FlutterActivity() {
             Manifest.permission.CAMERA,
             Manifest.permission.ACCESS_FINE_LOCATION
         )
+
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            permissions += Manifest.permission.WRITE_EXTERNAL_STORAGE
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             permissions += Manifest.permission.BLUETOOTH_CONNECT
@@ -122,6 +146,7 @@ class MainActivity: FlutterActivity() {
     
     override fun onDestroy() {
         super.onDestroy()
+        trajectoryController.cleanup()
         cameraController.cleanup()
     }
 }

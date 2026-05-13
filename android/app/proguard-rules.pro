@@ -1,0 +1,60 @@
+# Keep entire Insta360 SDK — R8 must not strip or rename these classes
+-keep class com.arashivision.** { *; }
+-keepclassmembers class com.arashivision.** { *; }
+
+# Suppress warnings for classes not bundled with the Insta360 SDK artifacts
+-dontwarn com.arashivision.onestreamtarget.OneStreamTarget$DualShadowObj
+-dontwarn com.arashivision.onestreamtarget.OneStreamTarget$ShadowObj
+-dontwarn com.arashivision.onestreamtarget.OneStreamTarget$StreamExtra
+-dontwarn com.arashivision.onestreamtarget.OneStreamTarget
+-dontwarn com.arashivision.onestreamtarget.StreamShadowTexture$onShadowTexutureListener
+-dontwarn com.arashivision.onestreamtarget.StreamShadowTexture
+-dontwarn com.arashivision.onestreamtarget.StreamTarget
+-dontwarn com.arashivision.onestreamtarget.TextureInfo
+
+# Guava / protobuf classes referenced by Insta360 SDK internals but not bundled
+-dontwarn com.google.common.util.concurrent.AtomicDouble
+-dontwarn com.google.protobuf.AbstractMessage$Builder
+-dontwarn com.google.protobuf.AbstractMessage$BuilderParent
+-dontwarn com.google.protobuf.AbstractMessage
+-dontwarn com.google.protobuf.AbstractMessageLite$Builder
+-dontwarn com.google.protobuf.AbstractParser
+-dontwarn com.google.protobuf.ByteString
+-dontwarn com.google.protobuf.CodedInputStream
+-dontwarn com.google.protobuf.CodedOutputStream
+-dontwarn com.google.protobuf.Descriptors$Descriptor
+-dontwarn com.google.protobuf.Descriptors$EnumDescriptor
+-dontwarn com.google.protobuf.Descriptors$EnumValueDescriptor
+-dontwarn com.google.protobuf.Descriptors$FieldDescriptor
+-dontwarn com.google.protobuf.Descriptors$FileDescriptor$InternalDescriptorAssigner
+-dontwarn com.google.protobuf.Descriptors$FileDescriptor
+-dontwarn com.google.protobuf.Descriptors$OneofDescriptor
+-dontwarn com.google.protobuf.ExtensionRegistry
+-dontwarn com.google.protobuf.ExtensionRegistryLite
+-dontwarn com.google.protobuf.GeneratedMessageV3$Builder
+-dontwarn com.google.protobuf.GeneratedMessageV3$BuilderParent
+-dontwarn com.google.protobuf.GeneratedMessageV3$FieldAccessorTable
+-dontwarn com.google.protobuf.GeneratedMessageV3
+-dontwarn com.google.protobuf.Internal$EnumLite
+-dontwarn com.google.protobuf.Internal$EnumLiteMap
+-dontwarn com.google.protobuf.Internal$ListAdapter$Converter
+-dontwarn com.google.protobuf.Internal$ListAdapter
+-dontwarn com.google.protobuf.Internal
+-dontwarn com.google.protobuf.InvalidProtocolBufferException
+-dontwarn com.google.protobuf.MapEntry$Builder
+-dontwarn com.google.protobuf.MapEntry
+-dontwarn com.google.protobuf.MapField
+-dontwarn com.google.protobuf.Message$Builder
+-dontwarn com.google.protobuf.Message
+-dontwarn com.google.protobuf.MessageLite$Builder
+-dontwarn com.google.protobuf.MessageLite
+-dontwarn com.google.protobuf.MessageOrBuilder
+-dontwarn com.google.protobuf.Parser
+-dontwarn com.google.protobuf.ProtocolMessageEnum
+-dontwarn com.google.protobuf.RepeatedFieldBuilderV3
+-dontwarn com.google.protobuf.SingleFieldBuilderV3
+-dontwarn com.google.protobuf.UninitializedMessageException
+-dontwarn com.google.protobuf.UnknownFieldSet$Builder
+-dontwarn com.google.protobuf.UnknownFieldSet
+-dontwarn com.google.protobuf.WireFormat$FieldType
+-dontwarn javax.annotation.Nullable

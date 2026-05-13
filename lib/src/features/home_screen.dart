@@ -1,7 +1,9 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:sitewalk/src/features/trajectory_path_preview.dart';
 
 class CameraControlScreen extends StatefulWidget {
   const CameraControlScreen({super.key});
@@ -19,10 +21,14 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
   bool _isStartingRecording = false;
   bool _hasLastVideo = false;
   bool _isPreparingPreview = false;
+  bool _isTrajectoryActive = false;
+  bool _hasLastTrajectory = false;
   String _connectionStatus = 'Disconnected';
   String _batteryLevel = 'Unknown';
   String _storageInfo = 'Unknown';
   String _currentMode = 'Photo';
+  String _trajectoryStatus = 'Idle';
+  Map<String, dynamic>? _lastTrajectory;
   Timer? _connectionTimeout;
 
   @override
@@ -104,6 +110,27 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
           });
           _showSnackBar('Recording failed: ${call.arguments}');
           break;
+        case 'onTrajectoryStarted':
+          setState(() {
+            _isTrajectoryActive = true;
+            _trajectoryStatus = 'Tracking';
+          });
+          break;
+        case 'onTrajectoryPoint':
+          setState(() {
+            _trajectoryStatus = 'Tracking path...';
+          });
+          break;
+        case 'onTrajectoryStopped':
+          await _loadLastTrajectory(showPreview: false);
+          break;
+        case 'onTrajectoryError':
+          setState(() {
+            _isTrajectoryActive = false;
+            _trajectoryStatus = 'Unavailable';
+          });
+          _showSnackBar('Trajectory error: ${call.arguments}');
+          break;
         case 'onRecordingTimeChanged':
           if (!_isRecording) {
             setState(() {
@@ -114,7 +141,8 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
           break;
         case 'onPreviewStatus':
           setState(() {
-            _isPreparingPreview = call.arguments?.toString() == 'Downloading preview...';
+            _isPreparingPreview =
+                call.arguments?.toString() == 'Downloading preview...';
           });
           _showSnackBar(call.arguments?.toString() ?? 'Preparing preview...');
           break;
@@ -184,9 +212,11 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
     setState(() {
       _isStartingRecording = true;
       _currentMode = 'Video';
+      _trajectoryStatus = 'Starting...';
     });
 
     try {
+      await _startTrajectorySession();
       final result = await platform.invokeMethod('startRecording');
       if (result == true) {
         _showSnackBar('Starting recording...');
@@ -194,6 +224,8 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
     } on PlatformException catch (e) {
       setState(() {
         _isStartingRecording = false;
+        _isTrajectoryActive = false;
+        _trajectoryStatus = 'Idle';
       });
       _showSnackBar('Failed to start recording: ${e.message}');
     }
@@ -208,9 +240,98 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
     try {
       await platform.invokeMethod('stopRecording');
       await platform.invokeMethod('closeLivePreview');
+      await _stopTrajectorySession();
     } on PlatformException catch (e) {
       _showSnackBar('Failed to stop recording: ${e.message}');
+      await _stopTrajectorySession();
     }
+  }
+
+  Future<void> _startTrajectorySession() async {
+    final captureId = DateTime.now().toUtc().toIso8601String();
+    final source = defaultTargetPlatform == TargetPlatform.iOS
+        ? 'arkit'
+        : 'arcore';
+
+    try {
+      await platform.invokeMethod('startTrajectorySession', {
+        'captureId': captureId,
+        'source': source,
+      });
+    } on PlatformException catch (e) {
+      setState(() {
+        _isTrajectoryActive = false;
+        _trajectoryStatus = 'Unavailable';
+      });
+      _showSnackBar('Recording without trajectory: ${e.message}');
+    }
+  }
+
+  Future<void> _stopTrajectorySession() async {
+    if (!_isTrajectoryActive) {
+      return;
+    }
+
+    try {
+      final trajectory = await platform.invokeMethod('stopTrajectorySession');
+      _setLastTrajectory(trajectory);
+    } on PlatformException catch (e) {
+      setState(() {
+        _isTrajectoryActive = false;
+        _trajectoryStatus = 'Stop failed';
+      });
+      _showSnackBar('Failed to stop trajectory: ${e.message}');
+    }
+  }
+
+  Future<void> _loadLastTrajectory({required bool showPreview}) async {
+    try {
+      final trajectory = await platform.invokeMethod('getLastTrajectory');
+      _setLastTrajectory(trajectory);
+      if (showPreview && mounted && _lastTrajectory != null) {
+        _openTrajectoryPreview();
+      }
+    } on PlatformException catch (e) {
+      _showSnackBar('Failed to load trajectory: ${e.message}');
+    }
+  }
+
+  Future<void> _exportLastTrajectory() async {
+    try {
+      final trajectory = await platform.invokeMethod('exportLastTrajectory');
+      _setLastTrajectory(trajectory);
+      _showSnackBar('Trajectory exported');
+    } on PlatformException catch (e) {
+      _showSnackBar('Failed to export trajectory: ${e.message}');
+    }
+  }
+
+  void _setLastTrajectory(dynamic value) {
+    if (value is! Map) {
+      return;
+    }
+
+    setState(() {
+      _lastTrajectory = Map<String, dynamic>.from(value);
+      _isTrajectoryActive = false;
+      _hasLastTrajectory = true;
+      final samples = (_lastTrajectory?['trajectory'] as List?)?.length ?? 0;
+      _trajectoryStatus = '$samples samples captured';
+    });
+  }
+
+  void _openTrajectoryPreview() {
+    final trajectory = _lastTrajectory;
+    if (trajectory == null) {
+      _showSnackBar('No trajectory captured yet');
+      return;
+    }
+
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => TrajectoryPathPreview(trajectory: trajectory),
+      ),
+    );
   }
 
   Future<void> _previewLastVideo() async {
@@ -285,7 +406,9 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
         _isConnecting = false;
         _connectionStatus = 'Connection timed out';
       });
-      _showSnackBar('Connection timed out. Connect to the camera Wi-Fi and try again.');
+      _showSnackBar(
+        'Connection timed out. Connect to the camera Wi-Fi and try again.',
+      );
     });
   }
 
@@ -309,176 +432,232 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
       ),
       body: Padding(
         padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Connection Status Card
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16.0),
-                child: Column(
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text('Status:', style: TextStyle(fontSize: 16)),
-                        Row(
-                          children: [
-                            Container(
-                              width: 12,
-                              height: 12,
-                              decoration: BoxDecoration(
-                                color: _isConnected ? Colors.green : Colors.red,
-                                shape: BoxShape.circle,
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Connection Status Card
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16.0),
+                  child: Column(
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Status:', style: TextStyle(fontSize: 16)),
+                          Row(
+                            children: [
+                              Container(
+                                width: 12,
+                                height: 12,
+                                decoration: BoxDecoration(
+                                  color: _isConnected
+                                      ? Colors.green
+                                      : Colors.red,
+                                  shape: BoxShape.circle,
+                                ),
                               ),
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              _connectionStatus,
-                              style: const TextStyle(fontSize: 16),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text('Battery: $_batteryLevel'),
-                        Text('Storage: $_storageInfo'),
-                      ],
-                    ),
-                  ],
+                              const SizedBox(width: 8),
+                              Text(
+                                _connectionStatus,
+                                style: const TextStyle(fontSize: 16),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text('Battery: $_batteryLevel'),
+                          Text('Storage: $_storageInfo'),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Trajectory:'),
+                          Text(_trajectoryStatus),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 16),
+              const SizedBox(height: 16),
 
-            // Connection Buttons
-            if (!_isConnected)
-              ElevatedButton.icon(
-                onPressed: _isConnecting ? null : _connectCamera,
-                icon: const Icon(Icons.bluetooth),
-                label: Text(_isConnecting ? 'Connecting...' : 'Connect Camera'),
-                style: ElevatedButton.styleFrom(
-                  padding: const EdgeInsets.all(16),
+              // Connection Buttons
+              if (!_isConnected)
+                ElevatedButton.icon(
+                  onPressed: _isConnecting ? null : _connectCamera,
+                  icon: const Icon(Icons.bluetooth),
+                  label: Text(
+                    _isConnecting ? 'Connecting...' : 'Connect Camera',
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.all(16),
+                  ),
+                )
+              else
+                ElevatedButton.icon(
+                  onPressed: _disconnectCamera,
+                  icon: const Icon(Icons.bluetooth_disabled),
+                  label: const Text('Disconnect Camera'),
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.all(16),
+                    backgroundColor: Colors.red,
+                  ),
                 ),
-              )
-            else
-              ElevatedButton.icon(
-                onPressed: _disconnectCamera,
-                icon: const Icon(Icons.bluetooth_disabled),
-                label: const Text('Disconnect Camera'),
-                style: ElevatedButton.styleFrom(
-                  padding: const EdgeInsets.all(16),
-                  backgroundColor: Colors.red,
-                ),
+
+              const SizedBox(height: 24),
+
+              // Mode Selection
+              const Text(
+                'Camera Mode:',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Photo'),
+                    selected: _currentMode == 'Photo',
+                    onSelected: _isConnected
+                        ? (_) => _switchMode('Photo')
+                        : null,
+                  ),
+                  ChoiceChip(
+                    label: const Text('Video'),
+                    selected: _currentMode == 'Video',
+                    onSelected: _isConnected
+                        ? (_) => _switchMode('Video')
+                        : null,
+                  ),
+                  ChoiceChip(
+                    label: const Text('Timelapse'),
+                    selected: _currentMode == 'Timelapse',
+                    onSelected: _isConnected
+                        ? (_) => _switchMode('Timelapse')
+                        : null,
+                  ),
+                ],
               ),
 
-            const SizedBox(height: 24),
+              const SizedBox(height: 24),
 
-            // Mode Selection
-            const Text(
-              'Camera Mode:',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              children: [
-                ChoiceChip(
-                  label: const Text('Photo'),
-                  selected: _currentMode == 'Photo',
-                  onSelected: _isConnected ? (_) => _switchMode('Photo') : null,
-                ),
-                ChoiceChip(
-                  label: const Text('Video'),
-                  selected: _currentMode == 'Video',
-                  onSelected: _isConnected ? (_) => _switchMode('Video') : null,
-                ),
-                ChoiceChip(
-                  label: const Text('Timelapse'),
-                  selected: _currentMode == 'Timelapse',
-                  onSelected: _isConnected
-                      ? (_) => _switchMode('Timelapse')
-                      : null,
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 24),
-
-            // Capture Controls
-            const Text(
-              'Capture Controls:',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 16),
-
-            // Photo Button
-            ElevatedButton.icon(
-              onPressed: _isConnected && !_isRecording ? _takePicture : null,
-              icon: const Icon(Icons.camera_alt, size: 32),
-              label: const Text('Take Picture', style: TextStyle(fontSize: 18)),
-              style: ElevatedButton.styleFrom(
-                padding: const EdgeInsets.all(20),
-                backgroundColor: Colors.blue,
+              // Capture Controls
+              const Text(
+                'Capture Controls:',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
               ),
-            ),
+              const SizedBox(height: 16),
 
-            const SizedBox(height: 16),
-
-            // Video Recording Button
-            if (!_isRecording)
+              // Photo Button
               ElevatedButton.icon(
-                onPressed: _isConnected && !_isStartingRecording
-                    ? _startRecording
-                    : null,
-                icon: const Icon(Icons.fiber_manual_record, size: 32),
-                label: Text(
-                  _isStartingRecording ? 'Starting...' : 'Start Recording',
-                  style: TextStyle(fontSize: 18),
-                ),
-                style: ElevatedButton.styleFrom(
-                  padding: const EdgeInsets.all(20),
-                  backgroundColor: Colors.red,
-                ),
-              )
-            else
-              ElevatedButton.icon(
-                onPressed: _stopRecording,
-                icon: const Icon(Icons.stop, size: 32),
+                onPressed: _isConnected && !_isRecording ? _takePicture : null,
+                icon: const Icon(Icons.camera_alt, size: 32),
                 label: const Text(
-                  'Stop Recording',
+                  'Take Picture',
                   style: TextStyle(fontSize: 18),
                 ),
                 style: ElevatedButton.styleFrom(
                   padding: const EdgeInsets.all(20),
-                  backgroundColor: Colors.orange,
+                  backgroundColor: Colors.blue,
                 ),
               ),
 
-            const SizedBox(height: 16),
+              const SizedBox(height: 16),
 
-            ElevatedButton.icon(
-              onPressed: _isConnected &&
-                      _hasLastVideo &&
-                      !_isRecording &&
-                      !_isPreparingPreview
-                  ? _previewLastVideo
-                  : null,
-              icon: const Icon(Icons.play_circle_outline, size: 32),
-              label: Text(
-                _isPreparingPreview ? 'Preparing Preview...' : 'Preview Last Video',
-                style: const TextStyle(fontSize: 18),
+              // Video Recording Button
+              if (!_isRecording)
+                ElevatedButton.icon(
+                  onPressed: _isConnected && !_isStartingRecording
+                      ? _startRecording
+                      : null,
+                  icon: const Icon(Icons.fiber_manual_record, size: 32),
+                  label: Text(
+                    _isStartingRecording ? 'Starting...' : 'Start Recording',
+                    style: TextStyle(fontSize: 18),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.all(20),
+                    backgroundColor: Colors.red,
+                  ),
+                )
+              else
+                ElevatedButton.icon(
+                  onPressed: _stopRecording,
+                  icon: const Icon(Icons.stop, size: 32),
+                  label: const Text(
+                    'Stop Recording',
+                    style: TextStyle(fontSize: 18),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.all(20),
+                    backgroundColor: Colors.orange,
+                  ),
+                ),
+
+              const SizedBox(height: 16),
+
+              ElevatedButton.icon(
+                onPressed:
+                    _isConnected &&
+                        _hasLastVideo &&
+                        !_isRecording &&
+                        !_isPreparingPreview
+                    ? _previewLastVideo
+                    : null,
+                icon: const Icon(Icons.play_circle_outline, size: 32),
+                label: Text(
+                  _isPreparingPreview
+                      ? 'Preparing Preview...'
+                      : 'Preview Last Video',
+                  style: const TextStyle(fontSize: 18),
+                ),
+                style: ElevatedButton.styleFrom(
+                  padding: const EdgeInsets.all(20),
+                  backgroundColor: Colors.green,
+                ),
               ),
-              style: ElevatedButton.styleFrom(
-                padding: const EdgeInsets.all(20),
-                backgroundColor: Colors.green,
+
+              const SizedBox(height: 16),
+
+              Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: _hasLastTrajectory
+                          ? () => _loadLastTrajectory(showPreview: true)
+                          : null,
+                      icon: const Icon(Icons.timeline),
+                      label: const Text('View Path'),
+                      style: ElevatedButton.styleFrom(
+                        padding: const EdgeInsets.all(16),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: _hasLastTrajectory
+                          ? _exportLastTrajectory
+                          : null,
+                      icon: const Icon(Icons.save_alt),
+                      label: const Text('Export JSON'),
+                      style: ElevatedButton.styleFrom(
+                        padding: const EdgeInsets.all(16),
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

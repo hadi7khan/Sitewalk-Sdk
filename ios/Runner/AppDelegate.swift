@@ -1,5 +1,6 @@
 import Flutter
 import UIKit
+import ARKit
 
 #if canImport(INSCameraSDK)
 import INSCameraSDK
@@ -42,6 +43,7 @@ import INSCameraServiceSDK
 #if canImport(INSCameraSDK)
 final class Insta360CameraController {
   private let channel: FlutterMethodChannel
+  private lazy var trajectoryController = TrajectoryController(channel: channel)
   private var isConnected = false
   private var isRecording = false
   private var lastVideoPath: String?
@@ -74,12 +76,21 @@ final class Insta360CameraController {
       previewLastVideo(result)
     case "openLivePreview", "closeLivePreview":
       result(true)
+    case "startTrajectorySession":
+      trajectoryController.start(call.arguments as? [String: Any], result: result)
+    case "stopTrajectorySession":
+      trajectoryController.stop(result)
+    case "getLastTrajectory":
+      trajectoryController.getLastTrajectory(result)
+    case "exportLastTrajectory":
+      trajectoryController.exportLastTrajectory(result)
     default:
       result(FlutterMethodNotImplemented)
     }
   }
 
   func cleanup() {
+    trajectoryController.cleanup()
     heartbeatTimer?.invalidate()
     connectionPollTimer?.invalidate()
     if isRecording {
@@ -289,6 +300,203 @@ final class Insta360CameraController {
     DispatchQueue.main.async {
       self.channel.invokeMethod(method, arguments: arguments)
     }
+  }
+}
+
+final class TrajectoryController: NSObject, ARSessionDelegate {
+  private let channel: FlutterMethodChannel
+  private let session = ARSession()
+  private var isTracking = false
+  private var captureId: String?
+  private var source = "arkit"
+  private var startedAt: Double?
+  private var endedAt: Double?
+  private var lastSampleAt: TimeInterval = 0
+  private var points: [[String: Double]] = []
+  private var exportPath: String?
+
+  init(channel: FlutterMethodChannel) {
+    self.channel = channel
+    super.init()
+    session.delegate = self
+  }
+
+  func start(_ arguments: [String: Any]?, result: @escaping FlutterResult) {
+    guard !isTracking else {
+      result(FlutterError(code: "TRAJECTORY_ACTIVE", message: "A trajectory session is already running", details: nil))
+      return
+    }
+    guard ARWorldTrackingConfiguration.isSupported else {
+      result(FlutterError(code: "ARKIT_UNAVAILABLE", message: "ARKit world tracking is not supported on this device", details: nil))
+      return
+    }
+
+    let requestedSource = (arguments?["source"] as? String)?.lowercased() ?? "arkit"
+    if requestedSource == "xrslam" {
+      notifyFlutter("onTrajectoryError", "XRSLAM is not bundled yet; falling back to ARKit")
+      source = "arkit"
+    } else {
+      source = requestedSource
+    }
+
+    captureId = arguments?["captureId"] as? String ?? "\(Int(Date().timeIntervalSince1970))"
+    startedAt = Date().timeIntervalSince1970
+    endedAt = nil
+    exportPath = nil
+    lastSampleAt = 0
+    points.removeAll()
+    isTracking = true
+
+    let configuration = ARWorldTrackingConfiguration()
+    configuration.planeDetection = []
+    configuration.worldAlignment = .gravity
+    session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
+    notifyFlutter("onTrajectoryStarted", [
+      "captureId": captureId as Any,
+      "source": source,
+      "startedAt": startedAt as Any
+    ])
+    result(true)
+  }
+
+  func stop(_ result: @escaping FlutterResult) {
+    guard isTracking else {
+      result(lastPayload())
+      return
+    }
+
+    isTracking = false
+    endedAt = Date().timeIntervalSince1970
+    session.pause()
+    var payload = lastPayload()
+    export(payload)
+    payload = lastPayload()
+    notifyFlutter("onTrajectoryStopped", payload)
+    result(payload)
+  }
+
+  func getLastTrajectory(_ result: @escaping FlutterResult) {
+    guard !points.isEmpty else {
+      result(FlutterError(code: "NO_TRAJECTORY", message: "No trajectory has been captured yet", details: nil))
+      return
+    }
+    result(lastPayload())
+  }
+
+  func exportLastTrajectory(_ result: @escaping FlutterResult) {
+    guard !points.isEmpty else {
+      result(FlutterError(code: "NO_TRAJECTORY", message: "No trajectory has been captured yet", details: nil))
+      return
+    }
+    export(lastPayload())
+    result(lastPayload())
+  }
+
+  func cleanup() {
+    isTracking = false
+    session.pause()
+  }
+
+  func session(_ session: ARSession, didUpdate frame: ARFrame) {
+    guard isTracking else { return }
+    guard frame.camera.trackingState.isTracking else { return }
+
+    let now = Date().timeIntervalSince1970
+    if now - lastSampleAt < 0.25 {
+      return
+    }
+    lastSampleAt = now
+
+    let transform = frame.camera.transform
+    let translation = transform.columns.3
+    let quaternion = simd_quatf(transform)
+    let point: [String: Double] = [
+      "tx": Double(translation.x),
+      "ty": Double(translation.y),
+      "tz": Double(translation.z),
+      "qx": Double(quaternion.vector.x),
+      "qy": Double(quaternion.vector.y),
+      "qz": Double(quaternion.vector.z),
+      "qw": Double(quaternion.vector.w),
+      "timestamp": now
+    ]
+    points.append(point)
+    notifyFlutter("onTrajectoryPoint", point)
+  }
+
+  func session(_ session: ARSession, didFailWithError error: Error) {
+    isTracking = false
+    notifyFlutter("onTrajectoryError", error.localizedDescription)
+  }
+
+  private func lastPayload() -> [String: Any] {
+    [
+      "captureId": captureId ?? "",
+      "source": source,
+      "startedAt": startedAt ?? 0,
+      "endedAt": endedAt ?? 0,
+      "trajectory": points,
+      "coordinates": normalizedCoordinates(points),
+      "exportPath": exportPath ?? ""
+    ]
+  }
+
+  private func normalizedCoordinates(_ samples: [[String: Double]]) -> [[String: Double]] {
+    guard !samples.isEmpty else { return [] }
+
+    let xs = samples.map { $0["tx"] ?? 0 }
+    let ys = samples.map { $0["tz"] ?? 0 }
+    let minX = xs.min() ?? 0
+    let maxX = xs.max() ?? minX
+    let minY = ys.min() ?? 0
+    let maxY = ys.max() ?? minY
+    let span = max(max(maxX - minX, maxY - minY), 0.001)
+
+    return samples.map { sample in
+      [
+        "x": min(max(((sample["tx"] ?? 0) - minX) / span, 0), 1),
+        "y": min(max(1 - (((sample["tz"] ?? 0) - minY) / span), 0), 1)
+      ]
+    }
+  }
+
+  private func export(_ payload: [String: Any]) {
+    do {
+      let base = try FileManager.default.url(
+        for: .documentDirectory,
+        in: .userDomainMask,
+        appropriateFor: nil,
+        create: true
+      )
+      let directory = base
+        .appendingPathComponent("Downloads", isDirectory: true)
+        .appendingPathComponent("Sitewalk", isDirectory: true)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      let safeCaptureId = (captureId ?? "\(Int(Date().timeIntervalSince1970))")
+        .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+      let filename = "sitewalk-trajectory-\(safeCaptureId).json"
+      let file = directory.appendingPathComponent(filename)
+      let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
+      try data.write(to: file)
+      exportPath = file.path
+    } catch {
+      notifyFlutter("onTrajectoryError", error.localizedDescription)
+    }
+  }
+
+  private func notifyFlutter(_ method: String, _ arguments: Any?) {
+    DispatchQueue.main.async {
+      self.channel.invokeMethod(method, arguments: arguments)
+    }
+  }
+}
+
+private extension ARCamera.TrackingState {
+  var isTracking: Bool {
+    if case .normal = self {
+      return true
+    }
+    return false
   }
 }
 #else

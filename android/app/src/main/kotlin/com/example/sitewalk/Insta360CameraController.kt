@@ -29,6 +29,7 @@ class Insta360CameraController(private val context: Context) {
     private var isConnected = false
     private var isRecording = false
     private var isLivePreviewOpen = false
+    private var suppressLivePreview = false
     private var boundWifiNetwork: Network? = null
     private var lastVideoPath: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -36,6 +37,13 @@ class Insta360CameraController(private val context: Context) {
     
     fun setMethodChannel(channel: MethodChannel) {
         methodChannel = channel
+    }
+
+    fun setSuppressLivePreview(value: Boolean) {
+        suppressLivePreview = value
+        if (value) {
+            closeLivePreview()
+        }
     }
     
     init {
@@ -160,14 +168,18 @@ class Insta360CameraController(private val context: Context) {
                         Log.d(TAG, "Recording starting")
                         isRecording = true
                         notifyFlutter("onRecordingStarted", null)
-                        openLivePreview()
+                        if (!suppressLivePreview) {
+                            openLivePreview()
+                        }
                     }
 
                     override fun onCaptureWorking() {
                         Log.d(TAG, "Recording working")
                         isRecording = true
                         notifyFlutter("onRecordingStarted", null)
-                        openLivePreview()
+                        if (!suppressLivePreview) {
+                            openLivePreview()
+                        }
                     }
 
                     override fun onCaptureTimeChanged(captureTime: Long) {

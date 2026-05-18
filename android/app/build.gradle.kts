@@ -19,17 +19,33 @@ android {
         jvmTarget = JavaVersion.VERSION_11.toString()
     }
 
+    // ── ORB-SLAM3 native build ───────────────────────────────────────────────
+    // Compiles orbslam3_jni.cpp → libsitewalk_orbslam3.so via the NDK.
+    // Pass -Porbslam3_root=/path/to/orb-slam3-android-build when available.
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.example.sitewalk"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = 28
         targetSdk = 34
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-std=c++17"
+                val orbslam3Root = project.findProperty("orbslam3_root")?.toString()
+                if (!orbslam3Root.isNullOrBlank()) {
+                    arguments += "-DORB_SLAM3_ROOT_DIR=$orbslam3Root"
+                }
+            }
         }
     }
 
@@ -52,6 +68,8 @@ android {
                 "lib/x86/**",
                 "lib/x86_64/**"
             )
+            // Insta360 SDK and OpenCV both bundle libc++_shared.so — pick one.
+            pickFirsts += setOf("lib/arm64-v8a/libc++_shared.so")
         }
     }
 }
@@ -64,6 +82,7 @@ dependencies {
     implementation("com.arashivision.sdk:sdkcamera:1.8.2_build_04")
     implementation("com.arashivision.sdk:sdkmedia:1.8.2_build_04")
     implementation("com.google.ar:core:1.45.0")
+    implementation("org.opencv:opencv:4.9.0")
 }
 
 configurations.configureEach {

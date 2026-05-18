@@ -28,6 +28,7 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
   String _storageInfo = 'Unknown';
   String _currentMode = 'Photo';
   String _trajectoryStatus = 'Idle';
+  String? _activeCaptureId;
   Map<String, dynamic>? _lastTrajectory;
   Timer? _connectionTimeout;
 
@@ -113,16 +114,32 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
         case 'onTrajectoryStarted':
           setState(() {
             _isTrajectoryActive = true;
-            _trajectoryStatus = 'Tracking';
+            final arguments = call.arguments;
+            if (arguments is Map && arguments['status'] != null) {
+              _trajectoryStatus = arguments['status'].toString();
+            } else if (arguments is Map && arguments['source'] != null) {
+              _trajectoryStatus = 'Tracking with ${arguments['source']}';
+            } else {
+              _trajectoryStatus = 'Tracking';
+            }
           });
           break;
         case 'onTrajectoryPoint':
           setState(() {
-            _trajectoryStatus = 'Tracking path...';
+            final arguments = call.arguments;
+            if (arguments is Map && arguments['status'] != null) {
+              _trajectoryStatus = arguments['status'].toString();
+            } else {
+              _trajectoryStatus = 'Tracking path...';
+            }
           });
           break;
         case 'onTrajectoryStopped':
-          await _loadLastTrajectory(showPreview: false);
+          if (call.arguments is Map) {
+            _setLastTrajectory(call.arguments);
+          } else {
+            await _loadLastTrajectory(showPreview: false);
+          }
           break;
         case 'onTrajectoryError':
           setState(() {
@@ -240,7 +257,17 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
     try {
       await platform.invokeMethod('stopRecording');
       await platform.invokeMethod('closeLivePreview');
-      await _stopTrajectorySession();
+      String? videoPath;
+      try {
+        final downloadedPath = await platform.invokeMethod(
+          'downloadLastVideo',
+          {if (_activeCaptureId != null) 'captureId': _activeCaptureId},
+        );
+        videoPath = downloadedPath?.toString();
+      } on PlatformException catch (e) {
+        _showSnackBar('Recorded video is not local yet: ${e.message}');
+      }
+      await _stopTrajectorySession(videoPath: videoPath);
     } on PlatformException catch (e) {
       _showSnackBar('Failed to stop recording: ${e.message}');
       await _stopTrajectorySession();
@@ -249,9 +276,10 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
 
   Future<void> _startTrajectorySession() async {
     final captureId = DateTime.now().toUtc().toIso8601String();
+    _activeCaptureId = captureId;
     final source = defaultTargetPlatform == TargetPlatform.iOS
-        ? 'arkit'
-        : 'arcore';
+        ? 'orbslam3'
+        : 'orbslam3';
 
     try {
       await platform.invokeMethod('startTrajectorySession', {
@@ -263,23 +291,33 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
         _isTrajectoryActive = false;
         _trajectoryStatus = 'Unavailable';
       });
+      _activeCaptureId = null;
       _showSnackBar('Recording without trajectory: ${e.message}');
     }
   }
 
-  Future<void> _stopTrajectorySession() async {
+  Future<void> _stopTrajectorySession({String? videoPath}) async {
     if (!_isTrajectoryActive) {
       return;
     }
 
     try {
-      final trajectory = await platform.invokeMethod('stopTrajectorySession');
+      if (videoPath != null && videoPath.isNotEmpty) {
+        setState(() {
+          _trajectoryStatus = 'Processing video...';
+        });
+      }
+      final trajectory = await platform.invokeMethod('stopTrajectorySession', {
+        if (videoPath != null && videoPath.isNotEmpty) 'videoPath': videoPath,
+      });
       _setLastTrajectory(trajectory);
+      _activeCaptureId = null;
     } on PlatformException catch (e) {
       setState(() {
         _isTrajectoryActive = false;
         _trajectoryStatus = 'Stop failed';
       });
+      _activeCaptureId = null;
       _showSnackBar('Failed to stop trajectory: ${e.message}');
     }
   }
@@ -314,9 +352,12 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
     setState(() {
       _lastTrajectory = Map<String, dynamic>.from(value);
       _isTrajectoryActive = false;
-      _hasLastTrajectory = true;
       final samples = (_lastTrajectory?['trajectory'] as List?)?.length ?? 0;
-      _trajectoryStatus = '$samples samples captured';
+      final source = _lastTrajectory?['source']?.toString() ?? 'unknown';
+      _hasLastTrajectory = samples > 0;
+      _trajectoryStatus = samples > 0
+          ? '$samples samples captured ($source)'
+          : 'No path captured ($source)';
     });
   }
 

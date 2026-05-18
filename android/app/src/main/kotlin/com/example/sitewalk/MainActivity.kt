@@ -22,7 +22,9 @@ class MainActivity: FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         
         cameraController = Insta360CameraController(this)
-        trajectoryController = TrajectoryController(this)
+        trajectoryController = TrajectoryController(this) {
+            cameraController.prepareLastVideoForAnalysis()
+        }
         
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {

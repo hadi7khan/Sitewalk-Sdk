@@ -1,10 +1,15 @@
 import Flutter
 import UIKit
 import ARKit
+import AVFoundation
 
 #if canImport(INSCameraSDK)
 import INSCameraSDK
 import INSCameraServiceSDK
+#endif
+
+#if canImport(INSCoreMedia)
+import INSCoreMedia
 #endif
 
 @main
@@ -47,9 +52,13 @@ final class Insta360CameraController {
   private var isConnected = false
   private var isRecording = false
   private var lastVideoPath: String?
+  private var lastLocalVideoPath: String?
   private var heartbeatTimer: Timer?
   private var connectionPollTimer: Timer?
   private var connectionDeadline: Date?
+#if canImport(INSCoreMedia)
+  private var fileDownloader: INSFileDownloader?
+#endif
 
   init(channel: FlutterMethodChannel) {
     self.channel = channel
@@ -67,6 +76,10 @@ final class Insta360CameraController {
       startRecording(result)
     case "stopRecording":
       stopRecording(result)
+    case "downloadLastVideo":
+      downloadLastVideo(call.arguments as? [String: Any], result: result)
+    case "processLocalOrbslam3Video":
+      trajectoryController.processLocalOrbslam3Video(call.arguments as? [String: Any], result: result)
     case "switchMode":
       let arguments = call.arguments as? [String: Any]
       switchMode(arguments?["mode"] as? String, result)
@@ -79,7 +92,11 @@ final class Insta360CameraController {
     case "startTrajectorySession":
       trajectoryController.start(call.arguments as? [String: Any], result: result)
     case "stopTrajectorySession":
-      trajectoryController.stop(result)
+      trajectoryController.stop(
+        call.arguments as? [String: Any],
+        fallbackVideoPath: lastLocalVideoPath,
+        result: result
+      )
     case "getLastTrajectory":
       trajectoryController.getLastTrajectory(result)
     case "exportLastTrajectory":
@@ -201,10 +218,97 @@ final class Insta360CameraController {
 
       self.isRecording = false
       self.lastVideoPath = videoInfo?.uri
+      self.lastLocalVideoPath = nil
       self.notifyFlutter("onRecordingStopped", nil)
       self.notifyFlutter("onLastVideoReady", self.lastVideoPath)
       result(true)
     }
+  }
+
+  private func downloadLastVideo(_ arguments: [String: Any]?, result: @escaping FlutterResult) {
+    let requestedPath = arguments?["videoPath"] as? String
+    let captureId = arguments?["captureId"] as? String ?? "\(Int(Date().timeIntervalSince1970))"
+
+    if let requestedPath, FileManager.default.fileExists(atPath: requestedPath) {
+      lastLocalVideoPath = requestedPath
+      result(requestedPath)
+      return
+    }
+
+    guard let remotePath = lastVideoPath, !remotePath.isEmpty else {
+      result(FlutterError(code: "NO_VIDEO", message: "No recorded video URI found on the camera yet", details: nil))
+      return
+    }
+
+    if FileManager.default.fileExists(atPath: remotePath) {
+      lastLocalVideoPath = remotePath
+      result(remotePath)
+      return
+    }
+
+    guard let remoteURL = URL(string: remotePath) else {
+      result(FlutterError(code: "INVALID_VIDEO_URI", message: "Camera returned an invalid video URI: \(remotePath)", details: nil))
+      return
+    }
+
+#if canImport(INSCoreMedia)
+    do {
+      let documents = try FileManager.default.url(
+        for: .documentDirectory,
+        in: .userDomainMask,
+        appropriateFor: nil,
+        create: true
+      )
+      let outputDirectory = documents
+        .appendingPathComponent("Sitewalk", isDirectory: true)
+        .appendingPathComponent("Videos", isDirectory: true)
+      let cacheDirectory = documents
+        .appendingPathComponent("Sitewalk", isDirectory: true)
+        .appendingPathComponent("VideoDownloadCache", isDirectory: true)
+      try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+
+      let safeCaptureId = captureId.replacingOccurrences(
+        of: "[^A-Za-z0-9._-]",
+        with: "_",
+        options: .regularExpression
+      )
+      let extensionName = remoteURL.pathExtension.isEmpty ? "mp4" : remoteURL.pathExtension
+      let filename = "\(safeCaptureId).\(extensionName)"
+      fileDownloader = INSFileDownloader(cacheDir: cacheDirectory, cacheCategory: .default)
+      notifyFlutter("onPreviewStatus", "Downloading video...")
+      let started = fileDownloader?.downloadURL(
+        remoteURL,
+        outputDir: outputDirectory,
+        rename: filename,
+        progress: { [weak self] progress in
+          self?.notifyFlutter("onPreviewStatus", "Downloading video \(Int(progress * 100))%")
+        },
+        completion: { [weak self] url, error in
+          guard let self else { return }
+          if let error {
+            result(FlutterError(code: "VIDEO_DOWNLOAD_FAILED", message: error.localizedDescription, details: nil))
+            return
+          }
+          self.lastLocalVideoPath = url.path
+          self.notifyFlutter("onLastVideoReady", url.path)
+          result(url.path)
+        }
+      ) ?? false
+
+      if !started {
+        result(FlutterError(code: "VIDEO_DOWNLOAD_BUSY", message: "The Insta360 downloader is already busy", details: nil))
+      }
+    } catch {
+      result(FlutterError(code: "VIDEO_DOWNLOAD_SETUP_FAILED", message: error.localizedDescription, details: nil))
+    }
+#else
+    result(FlutterError(
+      code: "VIDEO_DOWNLOAD_UNAVAILABLE",
+      message: "INSCoreMedia is not available, so camera video download cannot run. Pass a local videoPath to processLocalOrbslam3Video for testing.",
+      details: nil
+    ))
+#endif
   }
 
   private func switchMode(_ mode: String?, _ result: @escaping FlutterResult) {
@@ -306,14 +410,18 @@ final class Insta360CameraController {
 final class TrajectoryController: NSObject, ARSessionDelegate {
   private let channel: FlutterMethodChannel
   private let session = ARSession()
+  private let offlineQueue = DispatchQueue(label: "sitewalk.orbslam3.ios.offline", qos: .userInitiated)
+  private let offlineProcessor = Orbslam3OfflineProcessor()
   private var isTracking = false
   private var captureId: String?
   private var source = "arkit"
   private var startedAt: Double?
   private var endedAt: Double?
   private var lastSampleAt: TimeInterval = 0
+  private var lastTrackingStatusAt: TimeInterval = 0
   private var points: [[String: Double]] = []
   private var exportPath: String?
+  private var metadata: [String: Any] = [:]
 
   init(channel: FlutterMethodChannel) {
     self.channel = channel
@@ -326,40 +434,63 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
       result(FlutterError(code: "TRAJECTORY_ACTIVE", message: "A trajectory session is already running", details: nil))
       return
     }
-    guard ARWorldTrackingConfiguration.isSupported else {
-      result(FlutterError(code: "ARKIT_UNAVAILABLE", message: "ARKit world tracking is not supported on this device", details: nil))
-      return
-    }
 
     let requestedSource = (arguments?["source"] as? String)?.lowercased() ?? "arkit"
-    if requestedSource == "xrslam" {
-      notifyFlutter("onTrajectoryError", "XRSLAM is not bundled yet; falling back to ARKit")
+
+    if requestedSource == "orbslam3" || requestedSource == "insta360_slam" {
+      source = Orbslam3OfflineProcessor.isBackendAvailable() ? "orbslam3_ios" : "arkit"
+    } else if requestedSource == "xrslam" {
+      // XRSLAM has no iOS integration yet; silently degrade to ARKit so the
+      // trajectory session still succeeds and the UI keeps working.
       source = "arkit"
     } else {
       source = requestedSource
+    }
+
+    if source != "orbslam3_ios" {
+      guard ARWorldTrackingConfiguration.isSupported else {
+        result(FlutterError(code: "ARKIT_UNAVAILABLE", message: "ARKit world tracking is not supported on this device", details: nil))
+        return
+      }
     }
 
     captureId = arguments?["captureId"] as? String ?? "\(Int(Date().timeIntervalSince1970))"
     startedAt = Date().timeIntervalSince1970
     endedAt = nil
     exportPath = nil
+    metadata = [:]
+    if requestedSource == "orbslam3" || requestedSource == "insta360_slam", source == "arkit" {
+      metadata = [
+        "requestedSource": requestedSource,
+        "fallbackReason": Orbslam3OfflineProcessor.backendStatus()
+      ]
+    }
     lastSampleAt = 0
+    lastTrackingStatusAt = 0
     points.removeAll()
     isTracking = true
 
-    let configuration = ARWorldTrackingConfiguration()
-    configuration.planeDetection = []
-    configuration.worldAlignment = .gravity
-    session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
+    if source != "orbslam3_ios" {
+      let configuration = ARWorldTrackingConfiguration()
+      configuration.planeDetection = []
+      configuration.worldAlignment = .gravity
+      session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
+    }
+
+    let status = source == "orbslam3_ios"
+      ? "Waiting for recorded video..."
+      : (metadata["fallbackReason"] == nil ? "Tracking with ARKit..." : "Falling back to ARKit...")
+
     notifyFlutter("onTrajectoryStarted", [
       "captureId": captureId as Any,
       "source": source,
-      "startedAt": startedAt as Any
+      "startedAt": startedAt as Any,
+      "status": status
     ])
     result(true)
   }
 
-  func stop(_ result: @escaping FlutterResult) {
+  func stop(_ arguments: [String: Any]? = nil, fallbackVideoPath: String? = nil, result: @escaping FlutterResult) {
     guard isTracking else {
       result(lastPayload())
       return
@@ -367,7 +498,16 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
 
     isTracking = false
     endedAt = Date().timeIntervalSince1970
+
+    if source == "orbslam3_ios" {
+      processOfflineVideo(arguments: arguments, fallbackVideoPath: fallbackVideoPath, result: result)
+      return
+    }
+
     session.pause()
+    if points.isEmpty {
+      metadata["warning"] = "No ARKit samples were captured. Keep the iPhone camera uncovered, allow camera permission, and move the iPhone itself while recording."
+    }
     var payload = lastPayload()
     export(payload)
     payload = lastPayload()
@@ -397,9 +537,33 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
     session.pause()
   }
 
+  func processLocalOrbslam3Video(_ arguments: [String: Any]?, result: @escaping FlutterResult) {
+    let localCaptureId = arguments?["captureId"] as? String ?? "\(Int(Date().timeIntervalSince1970))"
+    guard let videoPath = arguments?["videoPath"] as? String, !videoPath.isEmpty else {
+      result(FlutterError(code: "MISSING_VIDEO_PATH", message: "processLocalOrbslam3Video requires a videoPath", details: nil))
+      return
+    }
+
+    captureId = localCaptureId
+    source = "orbslam3_ios"
+    startedAt = Date().timeIntervalSince1970
+    endedAt = nil
+    exportPath = nil
+    points.removeAll()
+    metadata = [:]
+    processOfflineVideo(arguments: arguments, fallbackVideoPath: videoPath, result: result)
+  }
+
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
     guard isTracking else { return }
-    guard frame.camera.trackingState.isTracking else { return }
+    guard frame.camera.trackingState.isTracking else {
+      let now = Date().timeIntervalSince1970
+      if now - lastTrackingStatusAt > 1.5 {
+        lastTrackingStatusAt = now
+        notifyFlutter("onTrajectoryPoint", ["status": frame.camera.trackingState.sitewalkStatus])
+      }
+      return
+    }
 
     let now = Date().timeIntervalSince1970
     if now - lastSampleAt < 0.25 {
@@ -430,7 +594,7 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
   }
 
   private func lastPayload() -> [String: Any] {
-    [
+    var payload: [String: Any] = [
       "captureId": captureId ?? "",
       "source": source,
       "startedAt": startedAt ?? 0,
@@ -439,6 +603,107 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
       "coordinates": normalizedCoordinates(points),
       "exportPath": exportPath ?? ""
     ]
+    if !metadata.isEmpty {
+      payload["metadata"] = metadata
+    }
+    return payload
+  }
+
+  private func processOfflineVideo(
+    arguments: [String: Any]?,
+    fallbackVideoPath: String?,
+    result: @escaping FlutterResult
+  ) {
+    let localCaptureId = captureId ?? "\(Int(Date().timeIntervalSince1970))"
+    let videoPath = (arguments?["videoPath"] as? String) ?? fallbackVideoPath
+    let settingsPath = arguments?["settingsPath"] as? String
+    let vocabularyPath = arguments?["vocabularyPath"] as? String
+    let fps = arguments?["fps"] as? Double ?? 10.0
+
+    guard let videoPath, !videoPath.isEmpty else {
+      let message = "ORB-SLAM3 iOS needs a local videoPath. Call downloadLastVideo after stopRecording or pass videoPath to stopTrajectorySession/processLocalOrbslam3Video."
+      notifyFlutter("onTrajectoryError", message)
+      result(FlutterError(code: "MISSING_VIDEO_PATH", message: message, details: nil))
+      return
+    }
+
+    notifyFlutter("onTrajectoryPoint", ["status": "Processing video..."])
+    offlineQueue.async { [weak self] in
+      guard let self else { return }
+      let payload: [AnyHashable: Any]?
+      let processorError: NSError?
+      do {
+        payload = try self.offlineProcessor.processVideo(
+          atPath: videoPath,
+          captureId: localCaptureId,
+          settings: settingsPath,
+          vocabulary: vocabularyPath,
+          fps: fps
+        )
+        processorError = nil
+      } catch let error as NSError {
+        payload = nil
+        processorError = error
+      }
+
+      DispatchQueue.main.async {
+        if let processorError {
+          let message = processorError.localizedDescription
+          self.metadata = [
+            "engine": "ORB-SLAM3 iOS offline monocular",
+            "videoPath": videoPath,
+            "frameFps": fps,
+            "poseCount": 0,
+            "backendStatus": Orbslam3OfflineProcessor.backendStatus()
+          ]
+          self.notifyFlutter("onTrajectoryError", message)
+          result(FlutterError(code: "ORBSLAM3_FAILED", message: message, details: processorError.userInfo))
+          return
+        }
+
+        guard let payload else {
+          let message = "ORB-SLAM3 iOS processing did not return a trajectory"
+          self.notifyFlutter("onTrajectoryError", message)
+          result(FlutterError(code: "ORBSLAM3_EMPTY", message: message, details: nil))
+          return
+        }
+
+        self.applyOfflinePayload(payload)
+        var exportedPayload = self.lastPayload()
+        self.export(exportedPayload)
+        exportedPayload = self.lastPayload()
+        self.notifyFlutter("onTrajectoryStopped", exportedPayload)
+        result(exportedPayload)
+      }
+    }
+  }
+
+  private func applyOfflinePayload(_ payload: [AnyHashable: Any]) {
+    if let source = payload["source"] as? String {
+      self.source = source
+    }
+    if let startedAt = payload["startedAt"] as? Double {
+      self.startedAt = startedAt
+    }
+    if let endedAt = payload["endedAt"] as? Double {
+      self.endedAt = endedAt
+    }
+    if let rawPoints = payload["trajectory"] as? [[String: Any]] {
+      points = rawPoints.map { sample in
+        sample.compactMapValues { value in
+          if let double = value as? Double {
+            return double
+          }
+          if let number = value as? NSNumber {
+            return number.doubleValue
+          }
+          return nil
+        }
+      }
+    }
+    if let metadata = payload["metadata"] as? [String: Any] {
+      self.metadata = metadata
+    }
   }
 
   private func normalizedCoordinates(_ samples: [[String: Double]]) -> [[String: Double]] {
@@ -498,6 +763,28 @@ private extension ARCamera.TrackingState {
     }
     return false
   }
+
+  var sitewalkStatus: String {
+    switch self {
+    case .notAvailable:
+      return "ARKit tracking unavailable"
+    case .limited(let reason):
+      switch reason {
+      case .initializing:
+        return "Initializing ARKit..."
+      case .excessiveMotion:
+        return "Move the iPhone more slowly"
+      case .insufficientFeatures:
+        return "Point the iPhone at textured surfaces"
+      case .relocalizing:
+        return "Relocalizing ARKit..."
+      @unknown default:
+        return "ARKit tracking limited"
+      }
+    case .normal:
+      return "Tracking with ARKit..."
+    }
+  }
 }
 #else
 final class Insta360CameraController {
@@ -510,12 +797,49 @@ final class Insta360CameraController {
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "connectCamera", "disconnectCamera", "takePicture", "startRecording", "stopRecording",
-         "switchMode", "getCameraInfo", "previewLastVideo", "openLivePreview", "closeLivePreview":
+         "switchMode", "getCameraInfo", "previewLastVideo", "openLivePreview", "closeLivePreview",
+         "getLastTrajectory", "exportLastTrajectory", "stopTrajectorySession", "downloadLastVideo":
       result(FlutterError(
         code: "INSTA360_SDK_MISSING",
         message: "Copy the Insta360 iOS .xcframework files into ios/Insta360SDK/Frameworks, then run pod install.",
         details: nil
       ))
+    case "processLocalOrbslam3Video":
+      let arguments = call.arguments as? [String: Any]
+      guard let videoPath = arguments?["videoPath"] as? String, !videoPath.isEmpty else {
+        result(FlutterError(code: "MISSING_VIDEO_PATH", message: "processLocalOrbslam3Video requires a videoPath", details: nil))
+        return
+      }
+      let captureId = arguments?["captureId"] as? String ?? "\(Int(Date().timeIntervalSince1970))"
+      let fps = arguments?["fps"] as? Double ?? 10.0
+      do {
+        let payload = try Orbslam3OfflineProcessor().processVideo(
+          atPath: videoPath,
+          captureId: captureId,
+          settings: arguments?["settingsPath"] as? String,
+          vocabulary: arguments?["vocabularyPath"] as? String,
+          fps: fps
+        )
+        result(payload)
+      } catch let error as NSError {
+        result(FlutterError(code: "ORBSLAM3_FAILED", message: error.localizedDescription, details: error.userInfo))
+      }
+    case "startTrajectorySession":
+      let arguments = call.arguments as? [String: Any]
+      let source = (arguments?["source"] as? String)?.lowercased()
+      if source == "insta360_slam" || source == "orbslam3" {
+        result(FlutterError(
+          code: "ORBSLAM3_UNAVAILABLE",
+          message: Orbslam3OfflineProcessor.backendStatus(),
+          details: nil
+        ))
+      } else {
+        result(FlutterError(
+          code: "INSTA360_SDK_MISSING",
+          message: "Copy the Insta360 iOS .xcframework files into ios/Insta360SDK/Frameworks, then run pod install.",
+          details: nil
+        ))
+      }
     default:
       result(FlutterMethodNotImplemented)
     }

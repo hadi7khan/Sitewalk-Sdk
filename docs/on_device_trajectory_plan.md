@@ -43,7 +43,14 @@ Implementation:
 - Show a debug path preview in Flutter.
 - Export the captured trajectory as JSON for comparison with backend output.
 
-## Prototype 2: XRSLAM Engine
+## Prototype 2: Android-First Insta360 SLAM
+
+The next prototype is Android-first path extraction from the recorded Insta360
+video using the bundled Android SDK's offline SLAM/pose APIs. See
+[`android_insta360_slam_plan.md`](android_insta360_slam_plan.md) for the
+implementation plan and validation checklist.
+
+## Future Prototype: XRSLAM Engine
 
 Goal: use XRSLAM as a future native pose source without changing Flutter or backend-facing JSON.
 

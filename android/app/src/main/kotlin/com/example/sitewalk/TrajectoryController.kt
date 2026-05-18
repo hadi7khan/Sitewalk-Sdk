@@ -2,6 +2,7 @@ package com.example.sitewalk
 
 import android.content.ContentValues
 import android.content.Context
+import android.app.Application
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -15,16 +16,29 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
+import com.arashivision.algorithm.AlgoMonoSequenceStabilizerUtil
+import com.arashivision.algorithm.AlgoMonoSequenceStabilizerUtil.GetPoseInfoOffline
 import com.google.ar.core.Config
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
+import com.arashivision.sdkmedia.InstaMediaSDK
+import com.arashivision.sdkmedia.work.WorkWrapper
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.File
 import java.io.OutputStreamWriter
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.PI
+import kotlin.math.round
+import kotlin.math.sqrt
+import kotlin.math.sin
 import java.util.concurrent.atomic.AtomicBoolean
 
-class TrajectoryController(private val context: Context) {
+class TrajectoryController(
+    private val context: Context,
+    private val videoProvider: (() -> File)? = null
+) {
     private val tag = "TrajectoryController"
     private val mainHandler = Handler(context.mainLooper)
     private var methodChannel: MethodChannel? = null
@@ -42,6 +56,8 @@ class TrajectoryController(private val context: Context) {
     private val isTracking = AtomicBoolean(false)
     private val points = mutableListOf<Map<String, Double>>()
     private var lastExportPath: String? = null
+    private var lastMetadata: Map<String, Any?> = emptyMap()
+
 
     fun setMethodChannel(channel: MethodChannel) {
         methodChannel = channel
@@ -54,17 +70,57 @@ class TrajectoryController(private val context: Context) {
         }
 
         val requestedSource = arguments?.get("source")?.toString()?.lowercase() ?: "arcore"
-        activeSource = if (requestedSource == "xrslam") {
-            notifyFlutter("onTrajectoryError", "XRSLAM is not bundled yet; falling back to ARCore")
-            "arcore"
-        } else {
-            requestedSource
-        }
         activeCaptureId = arguments?.get("captureId")?.toString() ?: System.currentTimeMillis().toString()
         startedAt = nowSeconds()
         endedAt = null
         lastExportPath = null
+        lastMetadata = emptyMap()
         points.clear()
+
+        if (requestedSource == "xrslam") {
+            result.error(
+                "XRSLAM_REMOVED",
+                "The experimental XRSLAM path has been removed. Use source=orbslam3 for the native ORB-SLAM3 scaffold.",
+                null
+            )
+            return
+        }
+
+        // ── Native ORB-SLAM3 analysis ────────────────────────────────────────
+        // Records normally, then on stop() will feed the recorded Insta360 video
+        // into a native ORB-SLAM3 adapter once the Android build is packaged.
+        if (requestedSource == "orbslam3") {
+            val unavailableReason = nativeOrbslam3UnavailableReason()
+            if (unavailableReason != null) {
+                result.error("ORBSLAM3_UNAVAILABLE", unavailableReason, null)
+                return
+            }
+
+            activeSource = "orbslam3"
+            workerThread = HandlerThread("sitewalk-orbslam3-analysis").apply { start() }
+            workerHandler = Handler(workerThread!!.looper)
+            isTracking.set(true)
+            notifyFlutter(
+                "onTrajectoryStarted",
+                mapOf("captureId" to activeCaptureId, "source" to activeSource, "startedAt" to startedAt)
+            )
+            result.success(true)
+            return
+        }
+
+        activeSource = requestedSource
+
+        if (activeSource == "insta360_slam") {
+            workerThread = HandlerThread("sitewalk-insta360-slam").apply { start() }
+            workerHandler = Handler(workerThread!!.looper)
+            isTracking.set(true)
+            notifyFlutter(
+                "onTrajectoryStarted",
+                mapOf("captureId" to activeCaptureId, "source" to activeSource, "startedAt" to startedAt)
+            )
+            result.success(true)
+            return
+        }
 
         workerThread = HandlerThread("sitewalk-trajectory").apply { start() }
         workerHandler = Handler(workerThread!!.looper)
@@ -97,6 +153,58 @@ class TrajectoryController(private val context: Context) {
 
         isTracking.set(false)
         endedAt = nowSeconds()
+
+        // ── ORB-SLAM3 stop: run offline video analysis ───────────────────────
+        if (activeSource == "orbslam3") {
+            notifyFlutter("onTrajectoryPoint", mapOf("status" to "Running ORB-SLAM3 on video..."))
+            workerHandler?.post {
+                try {
+                    runOrbslam3Analysis()
+                    val payload = lastPayload()
+                    exportPayload(payload)
+                    val exportedPayload = lastPayload()
+                    notifyFlutter("onTrajectoryStopped", exportedPayload)
+                    mainHandler.post { result.success(exportedPayload) }
+                } catch (error: Throwable) {
+                    Log.e(tag, "ORB-SLAM3 analysis failed", error)
+                    val message = error.message ?: "ORB-SLAM3 analysis failed"
+                    notifyFlutter("onTrajectoryError", message)
+                    mainHandler.post { result.error("ORBSLAM3_FAILED", message, null) }
+                } finally {
+                    workerThread?.quitSafely()
+                    workerThread = null
+                    workerHandler = null
+                }
+            }
+            return
+        }
+
+        if (activeSource == "insta360_slam") {
+            notifyFlutter("onTrajectoryPoint", mapOf("status" to "Analyzing Insta360 SLAM..."))
+            workerHandler?.post {
+                try {
+                    runInsta360SlamAnalysis()
+                    val payload = lastPayload()
+                    exportPayload(payload)
+                    val exportedPayload = lastPayload()
+                    notifyFlutter("onTrajectoryStopped", exportedPayload)
+                    mainHandler.post { result.success(exportedPayload) }
+                } catch (error: Throwable) {
+                    Log.e(tag, "Insta360 SLAM analysis failed", error)
+                    val message = error.message ?: "Insta360 SLAM analysis failed"
+                    notifyFlutter("onTrajectoryError", message)
+                    mainHandler.post {
+                        result.error("INSTA360_SLAM_FAILED", message, null)
+                    }
+                } finally {
+                    workerThread?.quitSafely()
+                    workerThread = null
+                    workerHandler = null
+                }
+            }
+            return
+        }
+
         workerHandler?.removeCallbacksAndMessages(null)
         cleanupSession()
         val payload = lastPayload()
@@ -166,6 +274,230 @@ class TrajectoryController(private val context: Context) {
             Log.e(tag, "ARCore trajectory sampling failed", error)
             notifyFlutter("onTrajectoryError", error.message ?: "ARCore sampling failed")
         }
+    }
+
+    private fun nativeOrbslam3UnavailableReason(): String? {
+        val engine = Orbslam3Engine()
+        return try {
+            if (engine.isAvailable()) {
+                null
+            } else {
+                engine.backendStatus()
+            }
+        } finally {
+            engine.destroy()
+        }
+    }
+
+    private fun runOrbslam3Analysis() {
+        val provider  = videoProvider ?: error("No video provider configured")
+        val videoFile = provider()
+        check(videoFile.exists() && videoFile.length() > 0L) {
+            "Recorded video is missing or empty: ${videoFile.absolutePath}"
+        }
+
+        val analyzer = NativeOrbslam3VideoAnalyzer(context) { progress ->
+            notifyFlutter("onTrajectoryPoint", mapOf("status" to progress))
+        }
+        val poses = analyzer.analyze(videoFile)
+
+        synchronized(points) {
+            points.clear()
+            points += poses
+        }
+        lastMetadata = mapOf(
+            "videoPath"   to videoFile.absolutePath,
+            "poseCount"   to poses.size,
+            "engine"      to "Native ORB-SLAM3"
+        )
+    }
+
+    private fun runInsta360SlamAnalysis() {
+        val provider = videoProvider ?: error("No Insta360 video provider is configured")
+        val videoFile = provider()
+        check(videoFile.exists() && videoFile.length() > 0L) {
+            "Recorded video is missing or empty: ${videoFile.absolutePath}"
+        }
+
+        InstaMediaSDK.init(context.applicationContext as Application)
+
+        val wrapper = WorkWrapper(videoFile.absolutePath)
+        wrapper.loadExtraData()
+
+        val option = GetPoseInfoOffline().apply {
+            url = videoFile.absolutePath
+            offset = ""
+            mediaFileSize = videoFile.length()
+            startTimeMs = 0.0
+            endTimeMs = wrapper.getDurationInMs().toDouble().coerceAtLeast(0.0)
+            firstTimestampMs = wrapper.getFirstFrameTimeOffset().toDouble()
+            savePoseFile = File(context.cacheDir, "sitewalk-slam-${safeCaptureId()}.json").absolutePath
+            debugPath = File(context.cacheDir, "sitewalk-slam-debug-${safeCaptureId()}").absolutePath
+        }
+
+        val poses = try {
+            AlgoMonoSequenceStabilizerUtil.getSlamPoseInfo(option)
+        } catch (error: UnsatisfiedLinkError) {
+            if (error.message?.contains("nativeGetSlamPoseInfo") == true) {
+                null
+            } else {
+                throw error
+            }
+        } ?: emptyArray()
+
+        if (poses.isEmpty()) {
+            buildGyroProxyTrajectory(
+                wrapper = wrapper,
+                videoFile = videoFile,
+                reason = "Native Insta360 SLAM pose extraction is not packaged in this Android SDK build"
+            )
+            return
+        }
+
+        val converted = poses.mapNotNull { pose ->
+            val translation = pose.t ?: return@mapNotNull null
+            if (translation.size < 3) {
+                return@mapNotNull null
+            }
+            val rotation = pose.r
+            val quaternion = if (rotation != null && rotation.size >= 9) {
+                quaternionFromRotationMatrix(rotation)
+            } else {
+                doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+            }
+            mapOf(
+                "tx" to translation[0],
+                "ty" to translation[1],
+                "tz" to translation[2],
+                "qx" to quaternion[0],
+                "qy" to quaternion[1],
+                "qz" to quaternion[2],
+                "qw" to quaternion[3],
+                "timestamp" to ((startedAt ?: 0.0) + pose.timestampS)
+            )
+        }
+        check(converted.isNotEmpty()) { "Insta360 SLAM poses did not contain usable translation data" }
+
+        synchronized(points) {
+            points.clear()
+            points += converted
+        }
+        lastMetadata = mapOf(
+            "videoPath" to videoFile.absolutePath,
+            "poseCount" to converted.size,
+            "engine" to "Insta360 Android SDK offline SLAM",
+            "durationMs" to wrapper.getDurationInMs(),
+            "firstFrameTimeOffsetMs" to wrapper.getFirstFrameTimeOffset()
+        )
+    }
+
+    private fun buildGyroProxyTrajectory(
+        wrapper: WorkWrapper,
+        videoFile: File,
+        reason: String
+    ) {
+        val gyroSamples = wrapper.getGyroInfo() ?: emptyArray()
+        check(gyroSamples.isNotEmpty()) {
+            "Insta360 video metadata loaded, but no SLAM poses or gyro samples were available"
+        }
+
+        var heading = 0.0
+        var x = 0.0
+        var z = 0.0
+        var turnAccum = 0.0
+        var wasTurning = false
+        var lastTimestampMs = gyroSamples.first().timestamp.toDouble()
+        val yawAxis = dominantGyroAxis(gyroSamples)
+        val yawDeadband = 0.08
+        val turnThreshold = 0.35
+        val straightWalkingSpeed = 1.0
+
+        val converted = gyroSamples.mapIndexed { index, gyro ->
+            val timestampMs = gyro.timestamp.toDouble()
+            val dt = if (index == 0) {
+                0.0
+            } else {
+                ((timestampMs - lastTimestampMs) / 1000.0).coerceIn(0.0, 0.25)
+            }
+            lastTimestampMs = timestampMs
+
+            val rawYawRate = when (yawAxis) {
+                0 -> gyro.rotation_x
+                1 -> gyro.rotation_y
+                else -> gyro.rotation_z
+            }
+            val yawRate = if (abs(rawYawRate) < yawDeadband) 0.0 else rawYawRate
+            val isTurning = abs(yawRate) > turnThreshold
+
+            if (isTurning) {
+                heading += yawRate * dt
+                turnAccum += yawRate * dt
+            } else {
+                if (wasTurning && abs(turnAccum) > PI / 5.0) {
+                    heading = snapToRightAngle(heading)
+                }
+                turnAccum = 0.0
+            }
+            wasTurning = isTurning
+
+            val step = if (isTurning) 0.0 else straightWalkingSpeed * dt
+            x += cos(heading) * step
+            z += sin(heading) * step
+
+            mapOf(
+                "tx" to x,
+                "ty" to 0.0,
+                "tz" to z,
+                "qx" to 0.0,
+                "qy" to 0.0,
+                "qz" to sin(heading / 2.0),
+                "qw" to cos(heading / 2.0),
+                "timestamp" to ((startedAt ?: 0.0) + (timestampMs - gyroSamples.first().timestamp) / 1000.0)
+            )
+        }
+
+        synchronized(points) {
+            points.clear()
+            points += converted
+        }
+
+        activeSource = "insta360_gyro_proxy"
+        lastMetadata = mapOf(
+            "videoPath" to videoFile.absolutePath,
+            "poseCount" to converted.size,
+            "engine" to "Insta360 gyro metadata proxy",
+            "fallbackFrom" to "insta360_slam",
+            "fallbackReason" to reason,
+            "warning" to "This is a turn-aware camera-motion proxy, not true SLAM translation",
+            "proxyModel" to "deadbanded gyro heading with straight-walk segments and right-angle turn snapping",
+            "gyroYawAxis" to yawAxis,
+            "durationMs" to wrapper.getDurationInMs(),
+            "firstFrameTimeOffsetMs" to wrapper.getFirstFrameTimeOffset()
+        )
+    }
+
+    private fun dominantGyroAxis(gyroSamples: Array<com.arashivision.insta360.basemedia.asset.GyroInfo>): Int {
+        var x = 0.0
+        var y = 0.0
+        var z = 0.0
+        gyroSamples.forEach {
+            x += abs(it.rotation_x)
+            y += abs(it.rotation_y)
+            z += abs(it.rotation_z)
+        }
+
+        return if (x >= y && x >= z) {
+            0
+        } else if (y >= z) {
+            1
+        } else {
+            2
+        }
+    }
+
+    private fun snapToRightAngle(heading: Double): Double {
+        val quarterTurn = PI / 2.0
+        return round(heading / quarterTurn) * quarterTurn
     }
 
     private fun cleanupSession() {
@@ -264,7 +596,8 @@ class TrajectoryController(private val context: Context) {
             "endedAt" to endedAt,
             "trajectory" to snapshot,
             "coordinates" to normalizedCoordinates(snapshot),
-            "exportPath" to lastExportPath
+            "exportPath" to lastExportPath,
+            "metadata" to lastMetadata
         )
     }
 
@@ -347,6 +680,53 @@ class TrajectoryController(private val context: Context) {
     private fun nowSeconds(): Double {
         return System.currentTimeMillis() / 1000.0 +
             (SystemClock.elapsedRealtimeNanos() % 1_000_000L) / 1_000_000_000.0
+    }
+
+    private fun quaternionFromRotationMatrix(matrix: DoubleArray): DoubleArray {
+        val m00 = matrix[0]
+        val m01 = matrix[1]
+        val m02 = matrix[2]
+        val m10 = matrix[3]
+        val m11 = matrix[4]
+        val m12 = matrix[5]
+        val m20 = matrix[6]
+        val m21 = matrix[7]
+        val m22 = matrix[8]
+        val trace = m00 + m11 + m22
+
+        return if (trace > 0.0) {
+            val s = sqrt(trace + 1.0) * 2.0
+            doubleArrayOf(
+                (m21 - m12) / s,
+                (m02 - m20) / s,
+                (m10 - m01) / s,
+                0.25 * s
+            )
+        } else if (m00 > m11 && m00 > m22) {
+            val s = sqrt(1.0 + m00 - m11 - m22) * 2.0
+            doubleArrayOf(
+                0.25 * s,
+                (m01 + m10) / s,
+                (m02 + m20) / s,
+                (m21 - m12) / s
+            )
+        } else if (m11 > m22) {
+            val s = sqrt(1.0 + m11 - m00 - m22) * 2.0
+            doubleArrayOf(
+                (m01 + m10) / s,
+                0.25 * s,
+                (m12 + m21) / s,
+                (m02 - m20) / s
+            )
+        } else {
+            val s = sqrt(1.0 + m22 - m00 - m11) * 2.0
+            doubleArrayOf(
+                (m02 + m20) / s,
+                (m12 + m21) / s,
+                0.25 * s,
+                (m10 - m01) / s
+            )
+        }
     }
 
     private fun notifyFlutter(method: String, arguments: Any?) {

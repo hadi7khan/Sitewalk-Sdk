@@ -1,0 +1,31 @@
+dependencies: \
+  /private/tmp/sitewalk-orbslam3/ORB_SLAM3/Thirdparty/DBoW2/DBoW2/FORB.cpp \
+  /private/tmp/sitewalk-orbslam3/ORB_SLAM3/Thirdparty/DBoW2/DBoW2/FORB.h \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/core.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/cvdef.h \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/version.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/hal/interface.h \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/cv_cpu_dispatch.h \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/base.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/opencv_modules.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/cvstd.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/cvstd_wrapper.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/neon_utils.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/vsx_utils.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/check.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/traits.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/matx.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/saturate.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/fast_math.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/types.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/mat.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/bufferpool.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/mat.inl.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/persistence.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/operations.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/cvstd.inl.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/utility.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/optim.hpp \
+  /Users/hadikhan/Desktop/Personal/sitewalk/ios/Orbslam3/ThirdParty/OpenCV/include/opencv2/core/ovx.hpp \
+  /private/tmp/sitewalk-orbslam3/ORB_SLAM3/Thirdparty/DBoW2/DBoW2/FClass.h

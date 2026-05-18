@@ -2,11 +2,14 @@ package com.example.sitewalk
 
 import android.app.Activity
 import android.app.Application
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -17,10 +20,18 @@ import com.arashivision.sdkcamera.camera.InstaCameraManager
 import com.arashivision.sdkcamera.camera.callback.ICameraChangedCallback
 import com.arashivision.sdkcamera.camera.callback.ICaptureStatusListener
 import com.arashivision.sdkcamera.camera.model.CaptureMode
+import com.arashivision.sdkmedia.InstaMediaSDK
+import com.arashivision.sdkmedia.export.ExportUtils
+import com.arashivision.sdkmedia.export.ExportVideoParamsBuilder
+import com.arashivision.sdkmedia.export.IExportCallback
+import com.arashivision.sdkmedia.work.WorkWrapper
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class Insta360CameraController(private val context: Context) {
     
@@ -32,6 +43,7 @@ class Insta360CameraController(private val context: Context) {
     private var suppressLivePreview = false
     private var boundWifiNetwork: Network? = null
     private var lastVideoPath: String? = null
+    private var pendingStopResult: MethodChannel.Result? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val cameraManager: InstaCameraManager by lazy { InstaCameraManager.getInstance() }
     
@@ -197,6 +209,8 @@ class Insta360CameraController(private val context: Context) {
                         lastVideoPath = paths?.lastOrNull()
                         notifyFlutter("onRecordingStopped", null)
                         notifyFlutter("onLastVideoReady", lastVideoPath)
+                        pendingStopResult?.success(true)
+                        pendingStopResult = null
                     }
 
                     override fun onCaptureError(errorCode: Int) {
@@ -205,6 +219,8 @@ class Insta360CameraController(private val context: Context) {
                         isLivePreviewOpen = false
                         closeLivePreview()
                         notifyFlutter("onRecordingError", errorCode)
+                        pendingStopResult?.error("STOP_RECORDING_ERROR", "Failed to stop recording: $errorCode", null)
+                        pendingStopResult = null
                     }
                 })
 
@@ -234,11 +250,12 @@ class Insta360CameraController(private val context: Context) {
         }
         
         try {
+            pendingStopResult = result
             CameraManager.getInstance().getPrimaryActiveCamera(false)?.stopNormalRecord(ByteArray(0))
                 ?: cameraManager.stopNormalRecord()
             closeLivePreview()
-            result.success(true)
         } catch (e: Exception) {
+            pendingStopResult = null
             Log.e(TAG, "Failed to stop recording", e)
             result.error("STOP_RECORDING_ERROR", e.message, null)
         }
@@ -311,6 +328,7 @@ class Insta360CameraController(private val context: Context) {
                 val previewFile = downloadVideoForPreview(videoUrl)
                 openVideoFile(previewFile)
                 notifyFlutter("onPreviewStatus", "Preview ready")
+                exportStitchedVideoToDownloads(previewFile)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to preview video", e)
                 notifyFlutter("onPreviewError", e.message ?: "Failed to preview video")
@@ -331,6 +349,20 @@ class Insta360CameraController(private val context: Context) {
     fun closeLivePreview(result: MethodChannel.Result) {
         closeLivePreview()
         result.success(true)
+    }
+
+    fun prepareLastVideoForAnalysis(): File {
+        val videoUrl = findLatestVideoUrl()
+            ?: error("No recorded video URL found on the camera yet")
+
+        if (!videoUrl.startsWith("http://") && !videoUrl.startsWith("https://")) {
+            val localFile = File(videoUrl)
+            if (localFile.exists()) {
+                return localFile
+            }
+        }
+
+        return downloadVideoForAnalysis(videoUrl)
     }
     
     private fun updateCameraInfo() {
@@ -448,9 +480,169 @@ class Insta360CameraController(private val context: Context) {
         }
         val outputFile = File(previewDir, fileName)
 
+        if (outputFile.exists() && outputFile.length() > 0L) {
+            return outputFile
+        }
+
         val connection = URL(videoUrl).openConnection() as HttpURLConnection
         connection.connectTimeout = 15000
         connection.readTimeout = 60000
+        connection.inputStream.use { input ->
+            outputFile.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        }
+        connection.disconnect()
+
+        return outputFile
+    }
+
+    private fun exportStitchedVideoToDownloads(sourceFile: File) {
+        notifyFlutter("onPreviewStatus", "Exporting stitched 360 MP4...")
+
+        val exportDir = File(context.cacheDir, "stitched-video-exports")
+        exportDir.mkdirs()
+        val outputFile = File(exportDir, stitchedExportFileName(sourceFile))
+        if (outputFile.exists()) {
+            outputFile.delete()
+        }
+
+        val exportId = AtomicReference<Int?>(null)
+        val failure = AtomicReference<String?>(null)
+        val latch = CountDownLatch(1)
+
+        try {
+            InstaMediaSDK.init(context.applicationContext as Application)
+            val wrapper = WorkWrapper(sourceFile.absolutePath)
+            wrapper.loadExtraData()
+
+            val params = ExportVideoParamsBuilder()
+                .setExportMode(ExportUtils.ExportMode.PANORAMA)
+                .setTargetPath(outputFile.absolutePath)
+                .setWidth(3840)
+                .setHeight(1920)
+                .setBitrate(50_000_000)
+                .setFps(30)
+                .setScreenRatio(2, 1)
+                .setDynamicStitch(true)
+                .setStabEnabled(true)
+
+            ExportUtils.exportVideo(wrapper, params, object : IExportCallback {
+                override fun onStart(id: Int) {
+                    exportId.set(id)
+                    Log.d(TAG, "Stitched MP4 export started: $id")
+                }
+
+                override fun onSuccess() {
+                    latch.countDown()
+                }
+
+                override fun onFail(errorCode: Int, errorMsg: String) {
+                    failure.set("Export failed ($errorCode): $errorMsg")
+                    latch.countDown()
+                }
+
+                override fun onCancel() {
+                    failure.set("Export cancelled")
+                    latch.countDown()
+                }
+
+                override fun onProgress(progress: Float) {
+                    val pct = (progress * 100).toInt().coerceIn(0, 100)
+                    if (pct % 10 == 0) {
+                        notifyFlutter("onPreviewStatus", "Exporting stitched 360 MP4... $pct%")
+                    }
+                }
+            })
+
+            if (!latch.await(30, TimeUnit.MINUTES)) {
+                exportId.get()?.let { ExportUtils.stopExport(it) }
+                error("Timed out while exporting stitched MP4")
+            }
+
+            failure.get()?.let { error(it) }
+            check(outputFile.exists() && outputFile.length() > 0L) {
+                "Stitched MP4 export produced an empty file"
+            }
+
+            val downloadsPath = publishMp4ToDownloads(outputFile)
+            notifyFlutter("onPreviewStatus", "Stitched MP4 saved: $downloadsPath")
+        } catch (error: Throwable) {
+            Log.e(TAG, "Failed to export stitched MP4", error)
+            notifyFlutter("onPreviewError", error.message ?: "Failed to export stitched MP4")
+        }
+    }
+
+    private fun stitchedExportFileName(sourceFile: File): String {
+        val base = sourceFile.nameWithoutExtension
+            .ifBlank { "insta360-video" }
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return "sitewalk-360-$base.mp4"
+    }
+
+    private fun publishMp4ToDownloads(sourceFile: File): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            publishMp4ToMediaStoreDownloads(sourceFile)
+        } else {
+            publishMp4ToLegacyDownloads(sourceFile)
+        }
+    }
+
+    private fun publishMp4ToMediaStoreDownloads(sourceFile: File): String {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(android.provider.MediaStore.Downloads.DISPLAY_NAME, sourceFile.name)
+            put(android.provider.MediaStore.Downloads.MIME_TYPE, "video/mp4")
+            put(
+                android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                "${Environment.DIRECTORY_DOWNLOADS}/Sitewalk"
+            )
+            put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+        }
+
+        val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: error("Unable to create Downloads video file")
+
+        resolver.openOutputStream(uri)?.use { output ->
+            sourceFile.inputStream().use { input ->
+                input.copyTo(output)
+            }
+        } ?: error("Unable to open Downloads video file")
+
+        values.clear()
+        values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        return "Downloads/Sitewalk/${sourceFile.name}"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun publishMp4ToLegacyDownloads(sourceFile: File): String {
+        val directory = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "Sitewalk"
+        )
+        directory.mkdirs()
+        val target = File(directory, sourceFile.name)
+        sourceFile.copyTo(target, overwrite = true)
+        return target.absolutePath
+    }
+
+    private fun downloadVideoForAnalysis(videoUrl: String): File {
+        val analysisDir = File(context.cacheDir, "trajectory-analysis")
+        analysisDir.mkdirs()
+
+        val fileName = videoUrl.substringBefore("?").substringAfterLast("/").ifBlank {
+            "insta360-slam-source.insv"
+        }
+        val outputFile = File(analysisDir, fileName)
+
+        if (outputFile.exists() && outputFile.length() > 0L) {
+            return outputFile
+        }
+
+        val connection = URL(videoUrl).openConnection() as HttpURLConnection
+        connection.connectTimeout = 15000
+        connection.readTimeout = 120000
         connection.inputStream.use { input ->
             outputFile.outputStream().use { output ->
                 input.copyTo(output)

@@ -32,6 +32,14 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
   Map<String, dynamic>? _lastTrajectory;
   Timer? _connectionTimeout;
 
+  Future<T?> _invokeCameraMethod<T>(
+    String method, [
+    dynamic arguments,
+    Duration timeout = const Duration(seconds: 30),
+  ]) {
+    return platform.invokeMethod<T>(method, arguments).timeout(timeout);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -157,11 +165,16 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
           }
           break;
         case 'onPreviewStatus':
+          final status = call.arguments?.toString() ?? 'Preparing preview...';
           setState(() {
-            _isPreparingPreview =
-                call.arguments?.toString() == 'Downloading preview...';
+            _isPreparingPreview = status == 'Downloading preview...';
+            if (status.startsWith('Downloading video')) {
+              _trajectoryStatus = status;
+            }
           });
-          _showSnackBar(call.arguments?.toString() ?? 'Preparing preview...');
+          if (!status.startsWith('Downloading video')) {
+            _showSnackBar(status);
+          }
           break;
         case 'onPreviewError':
           setState(() {
@@ -255,21 +268,44 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
     }
 
     try {
-      await platform.invokeMethod('stopRecording');
-      await platform.invokeMethod('closeLivePreview');
+      setState(() {
+        _trajectoryStatus = 'Stopping recording...';
+      });
+      await _invokeCameraMethod('stopRecording');
+      setState(() {
+        _trajectoryStatus = 'Preparing video...';
+      });
+      await _invokeCameraMethod(
+        'closeLivePreview',
+        null,
+        const Duration(seconds: 10),
+      );
       String? videoPath;
       try {
-        final downloadedPath = await platform.invokeMethod(
+        setState(() {
+          _trajectoryStatus = 'Preparing video download...';
+        });
+        await Future<void>.delayed(const Duration(seconds: 2));
+        final downloadedPath = await _invokeCameraMethod<String>(
           'downloadLastVideo',
           {if (_activeCaptureId != null) 'captureId': _activeCaptureId},
+          const Duration(minutes: 5),
         );
         videoPath = downloadedPath?.toString();
       } on PlatformException catch (e) {
         _showSnackBar('Recorded video is not local yet: ${e.message}');
+      } on TimeoutException {
+        _showSnackBar('Recorded video download timed out');
       }
       await _stopTrajectorySession(videoPath: videoPath);
     } on PlatformException catch (e) {
       _showSnackBar('Failed to stop recording: ${e.message}');
+      await _stopTrajectorySession();
+    } on TimeoutException {
+      _showSnackBar('Stop recording timed out');
+      setState(() {
+        _trajectoryStatus = 'Stop timed out';
+      });
       await _stopTrajectorySession();
     }
   }
@@ -297,7 +333,7 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
   }
 
   Future<void> _stopTrajectorySession({String? videoPath}) async {
-    if (!_isTrajectoryActive) {
+    if (!_isTrajectoryActive && (videoPath == null || videoPath.isEmpty)) {
       return;
     }
 
@@ -307,9 +343,9 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
           _trajectoryStatus = 'Processing video...';
         });
       }
-      final trajectory = await platform.invokeMethod('stopTrajectorySession', {
+      final trajectory = await _invokeCameraMethod('stopTrajectorySession', {
         if (videoPath != null && videoPath.isNotEmpty) 'videoPath': videoPath,
-      });
+      }, const Duration(minutes: 5));
       _setLastTrajectory(trajectory);
       _activeCaptureId = null;
     } on PlatformException catch (e) {
@@ -319,6 +355,13 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
       });
       _activeCaptureId = null;
       _showSnackBar('Failed to stop trajectory: ${e.message}');
+    } on TimeoutException {
+      setState(() {
+        _isTrajectoryActive = false;
+        _trajectoryStatus = 'Processing timed out';
+      });
+      _activeCaptureId = null;
+      _showSnackBar('Trajectory processing timed out');
     }
   }
 
@@ -341,6 +384,15 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
       _showSnackBar('Trajectory exported');
     } on PlatformException catch (e) {
       _showSnackBar('Failed to export trajectory: ${e.message}');
+    }
+  }
+
+  Future<void> _shareLastCapture() async {
+    try {
+      final trajectory = await platform.invokeMethod('shareLastCapture');
+      _setLastTrajectory(trajectory);
+    } on PlatformException catch (e) {
+      _showSnackBar('Failed to share capture: ${e.message}');
     }
   }
 
@@ -696,6 +748,17 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
                     ),
                   ),
                 ],
+              ),
+
+              const SizedBox(height: 12),
+
+              ElevatedButton.icon(
+                onPressed: _hasLastTrajectory ? _shareLastCapture : null,
+                icon: const Icon(Icons.ios_share),
+                label: const Text('Share Capture'),
+                style: ElevatedButton.styleFrom(
+                  padding: const EdgeInsets.all(16),
+                ),
               ),
             ],
           ),

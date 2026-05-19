@@ -45,6 +45,10 @@ class MonocularSession {
       double timestampSeconds,
       PoseSample* pose);
 
+  // Clears the map and tracking state so the session can process a new video
+  // without reloading the vocabulary. Only valid on an open session.
+  void reset();
+
   void shutdown();
 
  private:

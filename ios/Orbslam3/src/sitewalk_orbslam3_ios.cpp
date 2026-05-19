@@ -82,6 +82,15 @@ class MonocularSession::Impl {
     try {
       cv::Mat image(height, width, CV_8UC1, const_cast<unsigned char*>(pixels), bytesPerRow);
       Sophus::SE3f cameraFromWorld = slam_->TrackMonocular(image, timestampSeconds);
+
+      // Only record pose when tracking is actually OK (state 2).
+      // States 0/1/3/4 mean not-yet-initialized, recently-lost, or lost —
+      // TrackMonocular still returns (identity or stale) SE3 in those cases.
+      const int state = slam_->GetTrackingState();
+      if (state != 2) {
+        return false;
+      }
+
       Sophus::SE3f worldFromCamera = cameraFromWorld.inverse();
       Eigen::Vector3f translation = worldFromCamera.translation();
       Eigen::Quaternionf rotation = worldFromCamera.so3().unit_quaternion();
@@ -113,6 +122,23 @@ class MonocularSession::Impl {
     (void)pose;
     errorMessage_ = backend_status();
     return false;
+#endif
+  }
+
+  void reset() {
+#if defined(SITEWALK_ORBSLAM3_HAS_CORE)
+    if (slam_ != nullptr && open_) {
+      try {
+        slam_->Reset();
+        errorMessage_.clear();
+      } catch (const std::exception& error) {
+        errorMessage_ = error.what();
+        open_ = false;
+      } catch (...) {
+        errorMessage_ = "Unknown error while resetting ORB-SLAM3 session";
+        open_ = false;
+      }
+    }
 #endif
   }
 
@@ -160,6 +186,12 @@ bool MonocularSession::track_monochrome_frame(
     PoseSample* pose) {
   return impl_ != nullptr &&
          impl_->track_monochrome_frame(pixels, width, height, bytesPerRow, timestampSeconds, pose);
+}
+
+void MonocularSession::reset() {
+  if (impl_ != nullptr) {
+    impl_->reset();
+  }
 }
 
 void MonocularSession::shutdown() {

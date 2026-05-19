@@ -1,24 +1,34 @@
 %YAML:1.0
+---
+File.version: "1.0"
 
-# Keep this aligned with tools/orbslam3_offline/insta360_perspective_monocular.yaml.
-# Replace the intrinsics after calibrating the iOS frame/dewarp path.
+# Insta360 X5 single-lens wide-angle mode (the .mp4 recording, not 360 .insv).
+# The X5 wide-angle lens has ~120 deg horizontal FOV.
+# For a 1280x720 image with 120 deg horizontal FOV:
+#   fx = fy = (width/2) / tan(hFOV/2) = 640 / tan(60 deg) = 640 / 1.732 = 369
+# cx = width/2 = 640, cy = height/2 = 360
+# Distortion: set to 0 until a proper calibration is done with a checkerboard.
+# If tracking still fails on turns, calibrate with OpenCV or the Insta360 SDK
+# and replace these values with the measured intrinsics.
 Camera.type: "PinHole"
-Camera1.fx: 620.0
-Camera1.fy: 620.0
+Camera1.fx: 369.0
+Camera1.fy: 369.0
 Camera1.cx: 640.0
 Camera1.cy: 360.0
 Camera1.k1: 0.0
 Camera1.k2: 0.0
 Camera1.p1: 0.0
 Camera1.p2: 0.0
+Camera1.k3: 0.0
 Camera.width: 1280
 Camera.height: 720
-Camera.fps: 10.0
+Camera.fps: 10
 Camera.RGB: 1
 
-ORBextractor.nFeatures: 1500
+# Tuned for iPhone real-time performance.
+ORBextractor.nFeatures: 500
 ORBextractor.scaleFactor: 1.2
-ORBextractor.nLevels: 8
+ORBextractor.nLevels: 4
 ORBextractor.iniThFAST: 20
 ORBextractor.minThFAST: 7
 

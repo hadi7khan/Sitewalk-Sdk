@@ -8,11 +8,42 @@
 
 #if defined(SITEWALK_ORBSLAM3_AVAILABLE)
 #import "../Orbslam3/include/sitewalk_orbslam3_ios.hpp"
+#include <opencv2/imgproc.hpp>
 #endif
 
 static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orbslam3";
+static const int SitewalkOrbslam3InputWidth = 1280;
+static const int SitewalkOrbslam3InputHeight = 720;
+
+// Vocabulary is 139 MB and takes several minutes to load from text.
+// We keep one MonocularSession alive for the lifetime of the processor so
+// the vocabulary is only loaded on the first call; subsequent videos just
+// call reset() to clear the map and reuse the same in-memory vocabulary.
+@interface Orbslam3OfflineProcessor () {
+#if defined(SITEWALK_ORBSLAM3_AVAILABLE)
+  std::unique_ptr<sitewalk_orbslam3_ios::MonocularSession> _cachedSession;
+  NSString *_cachedVocabularyPath;
+  NSString *_cachedSettingsPath;
+#endif
+}
+@end
 
 @implementation Orbslam3OfflineProcessor
+
+- (void)dealloc {
+  [self shutdown];
+}
+
+- (void)shutdown {
+#if defined(SITEWALK_ORBSLAM3_AVAILABLE)
+  if (_cachedSession) {
+    _cachedSession->shutdown();
+    _cachedSession.reset();
+  }
+  _cachedVocabularyPath = nil;
+  _cachedSettingsPath = nil;
+#endif
+}
 
 + (BOOL)isBackendAvailable {
 #if defined(SITEWALK_ORBSLAM3_AVAILABLE)
@@ -35,6 +66,7 @@ static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orb
                                      settings:(nullable NSString *)settingsPath
                                    vocabulary:(nullable NSString *)vocabularyPath
                                           fps:(double)fps
+                                     progress:(nullable void(^)(NSString *status))progress
                                         error:(NSError **)error {
   NSFileManager *fileManager = NSFileManager.defaultManager;
   if (![fileManager fileExistsAtPath:videoPath]) {
@@ -99,6 +131,7 @@ static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orb
                                                settings:resolvedSettingsPath
                                              vocabulary:resolvedVocabularyPath
                                                     fps:fps
+                                             progress:progress
                                                   error:&readerError];
   if (readerPayload == nil) {
     if (error != nil) {
@@ -149,6 +182,7 @@ static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orb
                                     settings:(NSString *)settingsPath
                                   vocabulary:(NSString *)vocabularyPath
                                          fps:(double)fps
+                                    progress:(nullable void(^)(NSString *status))progress
                                        error:(NSError **)error {
   NSArray<AVAssetTrack *> *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
   AVAssetTrack *videoTrack = videoTracks.firstObject;
@@ -166,14 +200,31 @@ static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orb
   options.settingsPath = settingsPath.UTF8String ?: "";
   options.fps = fps > 0 ? fps : 10.0;
 
-  sitewalk_orbslam3_ios::MonocularSession session(options);
+  // Reuse the cached session if the vocab and settings paths match so the
+  // 139 MB vocabulary does not have to be reloaded from disk on every video.
+  BOOL pathsMatch = [_cachedVocabularyPath isEqualToString:vocabularyPath] &&
+                    [_cachedSettingsPath isEqualToString:settingsPath];
+  if (_cachedSession && _cachedSession->is_open() && pathsMatch) {
+    if (progress) progress(@"Reusing cached ORB-SLAM3 vocabulary. Resetting map for new video...");
+    _cachedSession->reset();
+  } else {
+    if (progress) progress(@"Loading ORB-SLAM3 vocabulary (first time — may take several minutes)...");
+    _cachedSession = std::make_unique<sitewalk_orbslam3_ios::MonocularSession>(options);
+    _cachedVocabularyPath = vocabularyPath;
+    _cachedSettingsPath = settingsPath;
+  }
+  sitewalk_orbslam3_ios::MonocularSession& session = *_cachedSession;
   if (!session.is_open()) {
+    NSString *message = [NSString stringWithUTF8String:session.error_message().c_str()];
     if (error != nil) {
-      NSString *message = [NSString stringWithUTF8String:session.error_message().c_str()];
       *error = [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
                                    code:9
                                userInfo:@{NSLocalizedDescriptionKey: message ?: @"Could not open ORB-SLAM3 session"}];
     }
+    // Evict the broken session so the next call tries again.
+    _cachedSession.reset();
+    _cachedVocabularyPath = nil;
+    _cachedSettingsPath = nil;
     return nil;
   }
 
@@ -206,11 +257,16 @@ static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orb
     return nil;
   }
 
-  const double sampleInterval = 1.0 / MAX(options.fps, 0.001);
-  double nextSampleTimestamp = 0.0;
-  NSUInteger decodedFrames = 0;
-  NSUInteger sampledFrames = 0;
-  NSMutableArray<NSDictionary *> *trajectory = [NSMutableArray array];
+	  const double sampleInterval = 1.0 / MAX(options.fps, 0.001);
+	  double nextSampleTimestamp = 0.0;
+	  NSUInteger decodedFrames = 0;
+	  NSUInteger fedFrames = 0;
+	  NSMutableArray<NSDictionary *> *trajectory = [NSMutableArray array];
+
+  const double videoDuration = CMTimeGetSeconds(asset.duration);
+  const NSUInteger estimatedFrames = (NSUInteger)MAX(1, videoDuration * options.fps);
+  const NSUInteger progressInterval = MAX(1, estimatedFrames / 20);
+  if (progress) progress(@"Processing video 0%");
 
   while (reader.status == AVAssetReaderStatusReading) {
     @autoreleasepool {
@@ -226,11 +282,11 @@ static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orb
         timestamp = (double)decodedFrames / options.fps;
       }
 
-      if (sampledFrames > 0 && timestamp + 0.0001 < nextSampleTimestamp) {
-        CFRelease(sampleBuffer);
-        continue;
-      }
-      nextSampleTimestamp = timestamp + sampleInterval;
+	      if (fedFrames > 0 && timestamp + 0.0001 < nextSampleTimestamp) {
+	        CFRelease(sampleBuffer);
+	        continue;
+	      }
+	      nextSampleTimestamp = timestamp + sampleInterval;
 
       CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
       if (imageBuffer == nil) {
@@ -257,23 +313,49 @@ static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orb
         bytesPerRow = CVPixelBufferGetBytesPerRow(imageBuffer);
       }
 
-      sitewalk_orbslam3_ios::PoseSample pose;
-      bool tracked = false;
-      if (baseAddress != nil && width > 0 && height > 0 && bytesPerRow >= width) {
-        tracked = session.track_monochrome_frame(
-            baseAddress,
-            (int)width,
-            (int)height,
-            (int)bytesPerRow,
-            timestamp,
-            &pose);
-      }
+	      sitewalk_orbslam3_ios::PoseSample pose;
+	      bool tracked = false;
+	      if (baseAddress != nil && width > 0 && height > 0 && bytesPerRow >= width) {
+	        cv::Mat decodedImage((int)height, (int)width, CV_8UC1, baseAddress, bytesPerRow);
+	        cv::Mat orbslamInput;
+	        if ((int)width == SitewalkOrbslam3InputWidth && (int)height == SitewalkOrbslam3InputHeight) {
+	          orbslamInput = decodedImage;
+	        } else {
+	          const double targetAspect = (double)SitewalkOrbslam3InputWidth / (double)SitewalkOrbslam3InputHeight;
+	          int cropWidth = (int)width;
+	          int cropHeight = (int)height;
+	          if ((double)cropWidth / (double)cropHeight > targetAspect) {
+	            cropWidth = (int)llround((double)cropHeight * targetAspect);
+	          } else {
+	            cropHeight = (int)llround((double)cropWidth / targetAspect);
+	          }
+	          cropWidth = MAX(1, MIN(cropWidth, (int)width));
+	          cropHeight = MAX(1, MIN(cropHeight, (int)height));
+	          const int cropX = MAX(0, ((int)width - cropWidth) / 2);
+	          const int cropY = MAX(0, ((int)height - cropHeight) / 2);
+	          cv::Mat cropped = decodedImage(cv::Rect(cropX, cropY, cropWidth, cropHeight));
+	          cv::resize(
+	              cropped,
+	              orbslamInput,
+	              cv::Size(SitewalkOrbslam3InputWidth, SitewalkOrbslam3InputHeight),
+	              0,
+	              0,
+	              cv::INTER_AREA);
+	        }
+	        fedFrames += 1;
+	        tracked = session.track_monochrome_frame(
+	            orbslamInput.data,
+	            orbslamInput.cols,
+	            orbslamInput.rows,
+	            (int)orbslamInput.step,
+	            timestamp,
+	            &pose);
+	      }
       CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
       CFRelease(sampleBuffer);
 
-      if (tracked) {
-        sampledFrames += 1;
-        [trajectory addObject:@{
+	      if (tracked) {
+	        [trajectory addObject:@{
           @"tx": @(pose.tx),
           @"ty": @(pose.ty),
           @"tz": @(pose.tz),
@@ -284,10 +366,18 @@ static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orb
           @"timestamp": @(pose.timestampSeconds)
         }];
       }
+      if (progress && decodedFrames % progressInterval == 0) {
+        int pct = (int)MIN(99, (decodedFrames * 100) / estimatedFrames);
+        NSString *poseInfo = trajectory.count > 0
+            ? [NSString stringWithFormat:@" — %lu poses tracked", (unsigned long)trajectory.count]
+            : (fedFrames < 10 ? @" — initializing..." : @" — no tracking yet");
+        progress([NSString stringWithFormat:@"Processing video %d%%%@", pct, poseInfo]);
+      }
     }
   }
 
-  session.shutdown();
+  // Do NOT shut down the session here. The vocabulary stays in memory so the
+  // next video can reuse it via reset() instead of reloading from disk.
 
   if (reader.status == AVAssetReaderStatusFailed) {
     if (error != nil) {
@@ -305,13 +395,20 @@ static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orb
     if (session.error_message().length() > 0) {
       message = [message stringByAppendingFormat:@": %@", [NSString stringWithUTF8String:session.error_message().c_str()]];
     }
-    if (error != nil) {
-      *error = [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
-                                   code:13
-                               userInfo:@{NSLocalizedDescriptionKey: message}];
-    }
-    return nil;
-  }
+	    if (error != nil) {
+	      *error = [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
+	                                   code:13
+	                               userInfo:@{
+	                                 NSLocalizedDescriptionKey: message,
+	                                 @"decodedFrameCount": @(decodedFrames),
+	                                 @"fedFrameCount": @(fedFrames),
+	                                 @"poseCount": @(trajectory.count),
+	                                 @"orbslamInputWidth": @(SitewalkOrbslam3InputWidth),
+	                                 @"orbslamInputHeight": @(SitewalkOrbslam3InputHeight)
+	                               }];
+	    }
+	    return nil;
+	  }
 
   NSArray<NSDictionary *> *coordinates = [self.class normalizedCoordinates:trajectory];
   NSNumber *durationSeconds = @(CMTimeGetSeconds(asset.duration));
@@ -332,10 +429,12 @@ static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orb
       @"videoPath": videoPath,
       @"settingsPath": settingsPath,
       @"vocabularyPath": vocabularyPath,
-      @"frameFps": @(options.fps),
-      @"decodedFrameCount": @(decodedFrames),
-      @"sampledFrameCount": @(sampledFrames),
-      @"poseCount": @(trajectory.count),
+	      @"frameFps": @(options.fps),
+	      @"decodedFrameCount": @(decodedFrames),
+	      @"fedFrameCount": @(fedFrames),
+	      @"orbslamInputWidth": @(SitewalkOrbslam3InputWidth),
+	      @"orbslamInputHeight": @(SitewalkOrbslam3InputHeight),
+	      @"poseCount": @(trajectory.count),
       @"trajectoryDistance": @([self.class trajectoryDistance:trajectory]),
       @"warning": @"Monocular ORB-SLAM3 scale is arbitrary unless calibrated/scaled."
     }

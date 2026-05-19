@@ -20,7 +20,8 @@
     "overrides" : {
       "commandLine" : {
         "table" : {
-
+          "ONLY_ACTIVE_ARCH" : "NO",
+          "SDKROOT" : "iphoneos26.4"
         }
       },
       "synthesized" : {

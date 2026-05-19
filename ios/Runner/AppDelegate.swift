@@ -2,6 +2,7 @@ import Flutter
 import UIKit
 import ARKit
 import AVFoundation
+import AVKit
 
 #if canImport(INSCameraSDK)
 import INSCameraSDK
@@ -28,7 +29,7 @@ import INSCoreMedia
         name: cameraChannelName,
         binaryMessenger: flutterController.binaryMessenger
       )
-      let controller = Insta360CameraController(channel: channel)
+      let controller = Insta360CameraController(channel: channel, rootViewController: flutterController)
       cameraController = controller
 
       channel.setMethodCallHandler { [weak controller] call, result in
@@ -45,9 +46,30 @@ import INSCoreMedia
   }
 }
 
+private func sitewalkFps(from arguments: [String: Any]?) -> Double {
+  guard let rawFps = arguments?["fps"] else {
+    return 10.0
+  }
+
+  let fps: Double?
+  if let number = rawFps as? NSNumber {
+    fps = number.doubleValue
+  } else if let string = rawFps as? String {
+    fps = Double(string)
+  } else {
+    fps = nil
+  }
+
+  guard let fps, fps > 0 else {
+    return 10.0
+  }
+  return fps
+}
+
 #if canImport(INSCameraSDK)
 final class Insta360CameraController {
   private let channel: FlutterMethodChannel
+  private weak var rootViewController: UIViewController?
   private lazy var trajectoryController = TrajectoryController(channel: channel)
   private var isConnected = false
   private var isRecording = false
@@ -56,12 +78,23 @@ final class Insta360CameraController {
   private var heartbeatTimer: Timer?
   private var connectionPollTimer: Timer?
   private var connectionDeadline: Date?
+  private var downloadWatchdogTimer: Timer?
+  private var lastDownloadProgressAt: Date?
+  private var lastDownloadProgress = 0.0
+  private var expectedVideoDownloadPath: String?
+  private var videoDownloadCacheDir: URL?
+  private var wasIdleTimerDisabledBeforeDownload = false
+  private var videoDownloadResult: FlutterResult?
+  private var stopRecordingResult: FlutterResult?
+  private var stopRecordingTimeoutTimer: Timer?
 #if canImport(INSCoreMedia)
   private var fileDownloader: INSFileDownloader?
+  private var previewDownloader: INSFileDownloader?
 #endif
 
-  init(channel: FlutterMethodChannel) {
+  init(channel: FlutterMethodChannel, rootViewController: UIViewController? = nil) {
     self.channel = channel
+    self.rootViewController = rootViewController
   }
 
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -101,6 +134,12 @@ final class Insta360CameraController {
       trajectoryController.getLastTrajectory(result)
     case "exportLastTrajectory":
       trajectoryController.exportLastTrajectory(result)
+    case "shareLastCapture":
+      trajectoryController.shareLastCapture(
+        videoPath: lastLocalVideoPath,
+        presenter: rootViewController,
+        result: result
+      )
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -110,6 +149,10 @@ final class Insta360CameraController {
     trajectoryController.cleanup()
     heartbeatTimer?.invalidate()
     connectionPollTimer?.invalidate()
+    downloadWatchdogTimer?.invalidate()
+    stopRecordingTimeoutTimer?.invalidate()
+    videoDownloadResult = nil
+    stopRecordingResult = nil
     if isRecording {
       INSCameraManager.shared().commandManager.stopCapture(with: nil) { _, _ in }
     }
@@ -148,6 +191,10 @@ final class Insta360CameraController {
   private func disconnectCamera(_ result: @escaping FlutterResult) {
     connectionPollTimer?.invalidate()
     heartbeatTimer?.invalidate()
+    downloadWatchdogTimer?.invalidate()
+    stopRecordingTimeoutTimer?.invalidate()
+    videoDownloadResult = nil
+    stopRecordingResult = nil
     INSCameraManager.socket().shutdown()
     isConnected = false
     isRecording = false
@@ -209,10 +256,28 @@ final class Insta360CameraController {
       result(FlutterError(code: "NOT_RECORDING", message: "No recording in progress", details: nil))
       return
     }
+    guard stopRecordingResult == nil else {
+      result(FlutterError(code: "STOP_RECORDING_BUSY", message: "Stop recording is already in progress", details: nil))
+      return
+    }
+
+    stopRecordingResult = result
+    stopRecordingTimeoutTimer?.invalidate()
+    stopRecordingTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 25.0, repeats: false) { [weak self] _ in
+      guard let self else { return }
+      self.isRecording = false
+      self.notifyFlutter("onRecordingError", "Timed out while stopping recording")
+      self.completeStopRecording(FlutterError(
+        code: "STOP_RECORDING_TIMEOUT",
+        message: "Timed out while waiting for the camera to stop recording",
+        details: nil
+      ))
+    }
 
     INSCameraManager.shared().commandManager.stopCapture(with: nil) { error, videoInfo in
+      guard self.stopRecordingResult != nil else { return }
       if let error {
-        result(FlutterError(code: "STOP_RECORDING_ERROR", message: error.localizedDescription, details: nil))
+        self.completeStopRecording(FlutterError(code: "STOP_RECORDING_ERROR", message: error.localizedDescription, details: nil))
         return
       }
 
@@ -221,7 +286,17 @@ final class Insta360CameraController {
       self.lastLocalVideoPath = nil
       self.notifyFlutter("onRecordingStopped", nil)
       self.notifyFlutter("onLastVideoReady", self.lastVideoPath)
-      result(true)
+      self.completeStopRecording(true)
+    }
+  }
+
+  private func completeStopRecording(_ value: Any?) {
+    guard let result = stopRecordingResult else { return }
+    stopRecordingResult = nil
+    stopRecordingTimeoutTimer?.invalidate()
+    stopRecordingTimeoutTimer = nil
+    DispatchQueue.main.async {
+      result(value)
     }
   }
 
@@ -246,13 +321,18 @@ final class Insta360CameraController {
       return
     }
 
-    guard let remoteURL = URL(string: remotePath) else {
-      result(FlutterError(code: "INVALID_VIDEO_URI", message: "Camera returned an invalid video URI: \(remotePath)", details: nil))
-      return
-    }
+    // INSHTTPURLForResourceURI converts the camera's relative URI
+    // (e.g. "/DCIM/Camera01/video.insv") into a full http://host:port/... URL.
+    // URL(string:) alone cannot do this and produces a "UrlError" from INSFileDownloader.
+    let remoteURL = INSHTTPURLForResourceURI(remotePath)
 
 #if canImport(INSCoreMedia)
     do {
+      guard videoDownloadResult == nil else {
+        result(FlutterError(code: "VIDEO_DOWNLOAD_BUSY", message: "The Insta360 downloader is already busy", details: nil))
+        return
+      }
+
       let documents = try FileManager.default.url(
         for: .documentDirectory,
         in: .userDomainMask,
@@ -260,6 +340,7 @@ final class Insta360CameraController {
         create: true
       )
       let outputDirectory = documents
+        .appendingPathComponent("Downloads", isDirectory: true)
         .appendingPathComponent("Sitewalk", isDirectory: true)
         .appendingPathComponent("Videos", isDirectory: true)
       let cacheDirectory = documents
@@ -273,33 +354,50 @@ final class Insta360CameraController {
         with: "_",
         options: .regularExpression
       )
-      let extensionName = remoteURL.pathExtension.isEmpty ? "mp4" : remoteURL.pathExtension
+      // .insv is an MP4 container; AVFoundation won't open it by extension alone.
+      let rawExt = remoteURL.pathExtension.lowercased()
+      let extensionName = (rawExt.isEmpty || rawExt == "insv") ? "mp4" : rawExt
       let filename = "\(safeCaptureId).\(extensionName)"
+      let expectedOutputPath = outputDirectory.appendingPathComponent(filename).path
       fileDownloader = INSFileDownloader(cacheDir: cacheDirectory, cacheCategory: .default)
+      expectedVideoDownloadPath = expectedOutputPath
+      videoDownloadCacheDir = cacheDirectory
+      videoDownloadResult = result
+      beginVideoDownloadWatchdog()
       notifyFlutter("onPreviewStatus", "Downloading video...")
       let started = fileDownloader?.downloadURL(
         remoteURL,
         outputDir: outputDirectory,
         rename: filename,
         progress: { [weak self] progress in
-          self?.notifyFlutter("onPreviewStatus", "Downloading video \(Int(progress * 100))%")
+          guard let self, self.videoDownloadResult != nil else { return }
+          self.lastDownloadProgressAt = Date()
+          self.lastDownloadProgress = Double(progress)
+          self.notifyFlutter("onPreviewStatus", "Downloading video \(Int(progress * 100))%")
         },
         completion: { [weak self] url, error in
           guard let self else { return }
+          guard self.videoDownloadResult != nil else { return }
           if let error {
-            result(FlutterError(code: "VIDEO_DOWNLOAD_FAILED", message: error.localizedDescription, details: nil))
+            self.completeVideoDownload(
+              FlutterError(code: "VIDEO_DOWNLOAD_FAILED", message: error.localizedDescription, details: nil)
+            )
             return
           }
           self.lastLocalVideoPath = url.path
           self.notifyFlutter("onLastVideoReady", url.path)
-          result(url.path)
+          self.completeVideoDownload(url.path)
         }
       ) ?? false
 
       if !started {
+        videoDownloadResult = nil
+        finishVideoDownloadWatchdog()
         result(FlutterError(code: "VIDEO_DOWNLOAD_BUSY", message: "The Insta360 downloader is already busy", details: nil))
       }
     } catch {
+      videoDownloadResult = nil
+      finishVideoDownloadWatchdog()
       result(FlutterError(code: "VIDEO_DOWNLOAD_SETUP_FAILED", message: error.localizedDescription, details: nil))
     }
 #else
@@ -309,6 +407,66 @@ final class Insta360CameraController {
       details: nil
     ))
 #endif
+  }
+
+  private func beginVideoDownloadWatchdog() {
+    wasIdleTimerDisabledBeforeDownload = UIApplication.shared.isIdleTimerDisabled
+    UIApplication.shared.isIdleTimerDisabled = true
+    lastDownloadProgressAt = Date()
+    startHeartbeats()
+    downloadWatchdogTimer?.invalidate()
+    downloadWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+      guard let self else { return }
+      guard let lastProgress = self.lastDownloadProgressAt else { return }
+      let stalledFor = Date().timeIntervalSince(lastProgress)
+      if self.lastDownloadProgress >= 0.98, stalledFor > 12,
+         let expectedPath = self.expectedVideoDownloadPath {
+        // INSFileDownloader writes to cacheDir first then moves to outputDir on
+        // completion. The completion callback sometimes never fires (~98% stall),
+        // so check both locations before giving up.
+        let filename = (expectedPath as NSString).lastPathComponent
+        let candidatePaths: [String] = [
+          expectedPath,
+          self.videoDownloadCacheDir?.appendingPathComponent(filename).path
+        ].compactMap { $0 }
+        if let foundPath = candidatePaths.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+          self.lastLocalVideoPath = foundPath
+          self.notifyFlutter("onLastVideoReady", foundPath)
+          self.completeVideoDownload(foundPath)
+          return
+        }
+      }
+      if stalledFor > 45 {
+        self.fileDownloader?.interrupt()
+        self.notifyFlutter("onPreviewError", "Video download stalled. Reconnect to the camera Wi-Fi and try again.")
+        self.completeVideoDownload(FlutterError(
+          code: "VIDEO_DOWNLOAD_STALLED",
+          message: "Video download stalled for more than 45 seconds. Reconnect to the camera Wi-Fi and try again.",
+          details: nil
+        ))
+      }
+    }
+  }
+
+  private func completeVideoDownload(_ value: Any?) {
+    guard let result = videoDownloadResult else { return }
+    videoDownloadResult = nil
+    // INSFileDownloader fires its completion on a background thread.
+    // finishVideoDownloadWatchdog touches UIApplication and Timer — both require main thread.
+    DispatchQueue.main.async { [weak self] in
+      self?.finishVideoDownloadWatchdog()
+      result(value)
+    }
+  }
+
+  private func finishVideoDownloadWatchdog() {
+    downloadWatchdogTimer?.invalidate()
+    downloadWatchdogTimer = nil
+    lastDownloadProgressAt = nil
+    lastDownloadProgress = 0.0
+    expectedVideoDownloadPath = nil
+    videoDownloadCacheDir = nil
+    UIApplication.shared.isIdleTimerDisabled = wasIdleTimerDisabledBeforeDownload
   }
 
   private func switchMode(_ mode: String?, _ result: @escaping FlutterResult) {
@@ -354,13 +512,90 @@ final class Insta360CameraController {
   }
 
   private func previewLastVideo(_ result: @escaping FlutterResult) {
-    guard lastVideoPath != nil else {
+    // If already downloaded, play immediately.
+    if let localPath = lastLocalVideoPath,
+       !localPath.isEmpty,
+       FileManager.default.fileExists(atPath: localPath) {
+      result(true)
+      DispatchQueue.main.async { [weak self] in self?.presentVideoPlayer(at: localPath) }
+      return
+    }
+
+    guard let remotePath = lastVideoPath, !remotePath.isEmpty else {
       result(FlutterError(code: "NO_VIDEO", message: "No recorded video URL found on the camera yet", details: nil))
       return
     }
 
-    notifyFlutter("onPreviewStatus", "Preview is not implemented on iOS yet")
+    // Remote path is already a local file (e.g. simulator / direct path).
+    if FileManager.default.fileExists(atPath: remotePath) {
+      lastLocalVideoPath = remotePath
+      result(true)
+      DispatchQueue.main.async { [weak self] in self?.presentVideoPlayer(at: remotePath) }
+      return
+    }
+
+    let remoteURL = INSHTTPURLForResourceURI(remotePath)
+
+    // Return immediately so Flutter doesn't block; download happens async.
     result(true)
+    notifyFlutter("onPreviewStatus", "Downloading preview...")
+
+#if canImport(INSCoreMedia)
+    do {
+      let cacheDir = try FileManager.default.url(
+        for: .cachesDirectory,
+        in: .userDomainMask,
+        appropriateFor: nil,
+        create: true
+      ).appendingPathComponent("Sitewalk/Previews", isDirectory: true)
+      try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+      let fileName = remoteURL.deletingPathExtension().lastPathComponent.isEmpty
+        ? "preview"
+        : remoteURL.deletingPathExtension().lastPathComponent
+      let rawPreviewExt = remoteURL.pathExtension.lowercased()
+      let ext = (rawPreviewExt.isEmpty || rawPreviewExt == "insv") ? "mp4" : rawPreviewExt
+      let outputName = "\(fileName).\(ext)"
+
+      previewDownloader = INSFileDownloader(cacheDir: cacheDir, cacheCategory: .default)
+      let started = previewDownloader?.downloadURL(
+        remoteURL,
+        outputDir: cacheDir,
+        rename: outputName,
+        progress: { [weak self] progress in
+          self?.notifyFlutter("onPreviewStatus", "Downloading preview \(Int(progress * 100))%")
+        },
+        completion: { [weak self] url, error in
+          guard let self else { return }
+          if let error {
+            self.notifyFlutter("onPreviewError", error.localizedDescription)
+            return
+          }
+          self.notifyFlutter("onPreviewStatus", "Preview ready")
+          DispatchQueue.main.async { self.presentVideoPlayer(at: url.path) }
+        }
+      ) ?? false
+
+      if !started {
+        notifyFlutter("onPreviewError", "Preview download could not start (downloader busy)")
+      }
+    } catch {
+      notifyFlutter("onPreviewError", error.localizedDescription)
+    }
+#else
+    notifyFlutter("onPreviewError", "Preview download requires INSCoreMedia. Copy the Insta360 iOS .xcframework files into ios/Insta360SDK/Frameworks, then run pod install.")
+#endif
+  }
+
+  private func presentVideoPlayer(at path: String) {
+    guard let presenter = rootViewController else { return }
+    let url = URL(fileURLWithPath: path)
+    let player = AVPlayer(url: url)
+    let playerVC = AVPlayerViewController()
+    playerVC.player = player
+    presenter.present(playerVC, animated: true) {
+      player.play()
+    }
   }
 
   private func setVideoMode(_ mode: String?, completion: @escaping (Error?) -> Void) {
@@ -395,7 +630,16 @@ final class Insta360CameraController {
 
   private func startHeartbeats() {
     heartbeatTimer?.invalidate()
-    heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+    heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+      guard let self else { return }
+      let state = INSCameraManager.socket().cameraState
+      guard state.rawValue == 2 else {
+        if self.isConnected {
+          self.isConnected = false
+          self.notifyFlutter("onCameraDisconnected", nil)
+        }
+        return
+      }
       INSCameraManager.shared().commandManager.sendHeartbeats(with: nil)
     }
   }
@@ -410,7 +654,7 @@ final class Insta360CameraController {
 final class TrajectoryController: NSObject, ARSessionDelegate {
   private let channel: FlutterMethodChannel
   private let session = ARSession()
-  private let offlineQueue = DispatchQueue(label: "sitewalk.orbslam3.ios.offline", qos: .userInitiated)
+  private let offlineQueue = DispatchQueue(label: "sitewalk.orbslam3.ios.offline", qos: .utility)
   private let offlineProcessor = Orbslam3OfflineProcessor()
   private var isTracking = false
   private var captureId: String?
@@ -491,15 +735,24 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
   }
 
   func stop(_ arguments: [String: Any]? = nil, fallbackVideoPath: String? = nil, result: @escaping FlutterResult) {
-    guard isTracking else {
-      result(lastPayload())
+    let videoPath = (arguments?["videoPath"] as? String) ?? fallbackVideoPath
+    let hasVideo = videoPath != nil && !videoPath!.isEmpty
+
+    if !isTracking {
+      if hasVideo {
+        // Trajectory session already ended (e.g. ARKit fallback completed early) but
+        // we still have a video — run ORB-SLAM3 offline processing.
+        processOfflineVideo(arguments: arguments, fallbackVideoPath: fallbackVideoPath, result: result)
+      } else {
+        result(lastPayload())
+      }
       return
     }
 
     isTracking = false
     endedAt = Date().timeIntervalSince1970
 
-    if source == "orbslam3_ios" {
+    if source == "orbslam3_ios" || hasVideo {
       processOfflineVideo(arguments: arguments, fallbackVideoPath: fallbackVideoPath, result: result)
       return
     }
@@ -532,9 +785,59 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
     result(lastPayload())
   }
 
+  func shareLastCapture(
+    videoPath: String?,
+    presenter: UIViewController?,
+    result: @escaping FlutterResult
+  ) {
+    guard !points.isEmpty else {
+      result(FlutterError(code: "NO_TRAJECTORY", message: "No trajectory has been captured yet", details: nil))
+      return
+    }
+    guard let presenter else {
+      result(FlutterError(code: "NO_PRESENTER", message: "Could not open the iOS share sheet", details: nil))
+      return
+    }
+
+    export(lastPayload())
+
+    var shareURLs: [URL] = []
+    if let exportPath, FileManager.default.fileExists(atPath: exportPath) {
+      shareURLs.append(URL(fileURLWithPath: exportPath))
+    }
+
+    let metadataVideoPath = metadata["videoPath"] as? String
+    let candidateVideoPath = [videoPath, metadataVideoPath]
+      .compactMap { $0 }
+      .first { !$0.isEmpty && FileManager.default.fileExists(atPath: $0) }
+    if let candidateVideoPath {
+      shareURLs.append(URL(fileURLWithPath: candidateVideoPath))
+    }
+
+    guard !shareURLs.isEmpty else {
+      result(FlutterError(code: "NO_EXPORT_FILES", message: "No exported JSON or downloaded video file was found", details: nil))
+      return
+    }
+
+    let activity = UIActivityViewController(activityItems: shareURLs, applicationActivities: nil)
+    if let popover = activity.popoverPresentationController {
+      popover.sourceView = presenter.view
+      popover.sourceRect = CGRect(
+        x: presenter.view.bounds.midX,
+        y: presenter.view.bounds.midY,
+        width: 1,
+        height: 1
+      )
+      popover.permittedArrowDirections = []
+    }
+    presenter.present(activity, animated: true)
+    result(lastPayload())
+  }
+
   func cleanup() {
     isTracking = false
     session.pause()
+    offlineProcessor.shutdown()
   }
 
   func processLocalOrbslam3Video(_ arguments: [String: Any]?, result: @escaping FlutterResult) {
@@ -603,6 +906,9 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
       "coordinates": normalizedCoordinates(points),
       "exportPath": exportPath ?? ""
     ]
+    if let videoPath = metadata["videoPath"] as? String, !videoPath.isEmpty {
+      payload["videoPath"] = videoPath
+    }
     if !metadata.isEmpty {
       payload["metadata"] = metadata
     }
@@ -618,7 +924,7 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
     let videoPath = (arguments?["videoPath"] as? String) ?? fallbackVideoPath
     let settingsPath = arguments?["settingsPath"] as? String
     let vocabularyPath = arguments?["vocabularyPath"] as? String
-    let fps = arguments?["fps"] as? Double ?? 10.0
+    let fps = sitewalkFps(from: arguments)
 
     guard let videoPath, !videoPath.isEmpty else {
       let message = "ORB-SLAM3 iOS needs a local videoPath. Call downloadLastVideo after stopRecording or pass videoPath to stopTrajectorySession/processLocalOrbslam3Video."
@@ -627,8 +933,24 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
       return
     }
 
-    notifyFlutter("onTrajectoryPoint", ["status": "Processing video..."])
-    offlineQueue.async { [weak self] in
+    notifyFlutter("onTrajectoryPoint", ["status": "Video ready. Starting ORB-SLAM3..."])
+    UIApplication.shared.isIdleTimerDisabled = true
+
+    // ORBvoc.txt is ~139 MB and takes several minutes to load on device.
+    // Fire a timer on the main run loop so the UI shows progress instead of freezing.
+    // The timer cancels itself once frame processing begins (first "Processing video" callback).
+    var vocabElapsedSeconds = 0
+    var vocabTimer: Timer?
+    vocabTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] timer in
+      vocabElapsedSeconds += 3
+      self?.notifyFlutter("onTrajectoryPoint", ["status": "Loading ORB-SLAM3 vocabulary... (\(vocabElapsedSeconds)s)"])
+    }
+
+    // GCD serial queues only get 512 KB of stack. ORB-SLAM3's TrackMonocular
+    // allocates deeply during feature extraction and overflows that limit
+    // (__chkstk_darwin / EXC_BAD_ACCESS). Use a Foundation Thread so we can
+    // set a stack size that matches the main thread (8 MB).
+    let slamThread = Thread { [weak self] in
       guard let self else { return }
       let payload: [AnyHashable: Any]?
       let processorError: NSError?
@@ -638,7 +960,13 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
           captureId: localCaptureId,
           settings: settingsPath,
           vocabulary: vocabularyPath,
-          fps: fps
+          fps: fps,
+          progress: { [weak self] status in
+            if status.hasPrefix("Processing video") {
+              DispatchQueue.main.async { vocabTimer?.invalidate(); vocabTimer = nil }
+            }
+            self?.notifyFlutter("onTrajectoryPoint", ["status": status])
+          }
         )
         processorError = nil
       } catch let error as NSError {
@@ -647,6 +975,9 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
       }
 
       DispatchQueue.main.async {
+        vocabTimer?.invalidate()
+        vocabTimer = nil
+        UIApplication.shared.isIdleTimerDisabled = false
         if let processorError {
           let message = processorError.localizedDescription
           self.metadata = [
@@ -676,6 +1007,9 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
         result(exportedPayload)
       }
     }
+    slamThread.stackSize = 8 * 1024 * 1024  // 8 MB — matches iOS main thread; GCD default is 512 KB
+    slamThread.qualityOfService = .utility
+    slamThread.start()
   }
 
   private func applyOfflinePayload(_ payload: [AnyHashable: Any]) {
@@ -790,7 +1124,7 @@ private extension ARCamera.TrackingState {
 final class Insta360CameraController {
   private let channel: FlutterMethodChannel
 
-  init(channel: FlutterMethodChannel) {
+  init(channel: FlutterMethodChannel, rootViewController: UIViewController? = nil) {
     self.channel = channel
   }
 
@@ -798,7 +1132,7 @@ final class Insta360CameraController {
     switch call.method {
     case "connectCamera", "disconnectCamera", "takePicture", "startRecording", "stopRecording",
          "switchMode", "getCameraInfo", "previewLastVideo", "openLivePreview", "closeLivePreview",
-         "getLastTrajectory", "exportLastTrajectory", "stopTrajectorySession", "downloadLastVideo":
+         "getLastTrajectory", "exportLastTrajectory", "shareLastCapture", "stopTrajectorySession", "downloadLastVideo":
       result(FlutterError(
         code: "INSTA360_SDK_MISSING",
         message: "Copy the Insta360 iOS .xcframework files into ios/Insta360SDK/Frameworks, then run pod install.",
@@ -811,7 +1145,7 @@ final class Insta360CameraController {
         return
       }
       let captureId = arguments?["captureId"] as? String ?? "\(Int(Date().timeIntervalSince1970))"
-      let fps = arguments?["fps"] as? Double ?? 10.0
+      let fps = sitewalkFps(from: arguments)
       do {
         let payload = try Orbslam3OfflineProcessor().processVideo(
           atPath: videoPath,

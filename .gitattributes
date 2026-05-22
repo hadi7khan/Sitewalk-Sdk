@@ -1,0 +1,7 @@
+ios/Orbslam3/Vocabulary/ORBvoc.txt filter=lfs diff=lfs merge=lfs -text
+ios/Orbslam3/ThirdParty/OpenCV/opencv2.framework/Versions/A/opencv2 filter=lfs diff=lfs merge=lfs -text
+ios/Orbslam3/ThirdParty/OpenCV/opencv-ios-framework.zip filter=lfs diff=lfs merge=lfs -text
+ios/Insta360SDK/Frameworks/INSCoreMedia.xcframework/ios-arm64/INSCoreMedia.framework/INSCoreMedia filter=lfs diff=lfs merge=lfs -text
+ios/Insta360SDK/Frameworks/INSCoreMedia.xcframework/ios-arm64/dSYMs/INSCoreMedia.framework.dSYM/Contents/Resources/DWARF/INSCoreMedia filter=lfs diff=lfs merge=lfs -text
+ios/Insta360SDK/Frameworks/INSCoreMedia.xcframework/ios-arm64-simulator/INSCoreMedia.framework/INSCoreMedia filter=lfs diff=lfs merge=lfs -text
+ios/Insta360SDK/Frameworks/INSCoreMedia.xcframework/ios-arm64-simulator/dSYMs/INSCoreMedia.framework.dSYM/Contents/Resources/DWARF/INSCoreMedia filter=lfs diff=lfs merge=lfs -text

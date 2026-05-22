@@ -3,4 +3,13 @@
     <cache-path
         name="preview_cache"
         path="previews/" />
+    <cache-path
+        name="trajectory_analysis_cache"
+        path="trajectory-analysis/" />
+    <cache-path
+        name="stitched_video_exports_cache"
+        path="stitched-video-exports/" />
+    <external-path
+        name="external_downloads"
+        path="Download/" />
 </paths>

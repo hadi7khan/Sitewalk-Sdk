@@ -2,7 +2,9 @@ package com.example.sitewalk
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.app.Application
+import android.net.Uri
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -23,6 +25,7 @@ import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import com.arashivision.sdkmedia.InstaMediaSDK
 import com.arashivision.sdkmedia.work.WorkWrapper
+import androidx.core.content.FileProvider
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.File
@@ -232,6 +235,54 @@ class TrajectoryController(
         result.success(lastPayload())
     }
 
+    fun shareLastCapture(result: MethodChannel.Result) {
+        val payload = lastPayload()
+        if ((payload["trajectory"] as List<*>).isNotEmpty()) {
+            exportPayload(payload)
+        }
+
+        val shareUris = mutableListOf<Uri>()
+        lastExportPath?.let { path ->
+            uriForSharePath(path)?.let { shareUris += it }
+        }
+
+        val metadataVideoPath = lastMetadata["videoPath"]?.toString()
+        val fallbackVideoPath = if (metadataVideoPath.isNullOrBlank()) {
+            try {
+                videoProvider?.invoke()?.absolutePath
+            } catch (error: Throwable) {
+                Log.e(tag, "Unable to prepare fallback video for sharing", error)
+                null
+            }
+        } else {
+            null
+        }
+        val shareVideoPath = metadataVideoPath ?: fallbackVideoPath
+        shareVideoPath
+            ?.takeIf { it.isNotBlank() }
+            ?.let { File(it) }
+            ?.takeIf { it.exists() && it.length() > 0L }
+            ?.let { shareUris += fileUriForShare(it) }
+
+        if (shareUris.isEmpty()) {
+            result.error("NO_EXPORT_FILES", "No trajectory JSON or downloaded video file was found", null)
+            return
+        }
+
+        val shareIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = if (shareUris.size == 1 && shareVideoPath != null) "video/*" else "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(shareUris))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(shareIntent, "Share Capture").apply {
+            if (context !is android.app.Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        context.startActivity(chooser)
+        result.success(lastPayload())
+    }
+
     fun cleanup() {
         isTracking.set(false)
         workerHandler?.removeCallbacksAndMessages(null)
@@ -295,6 +346,11 @@ class TrajectoryController(
         check(videoFile.exists() && videoFile.length() > 0L) {
             "Recorded video is missing or empty: ${videoFile.absolutePath}"
         }
+        lastMetadata = mapOf(
+            "videoPath" to videoFile.absolutePath,
+            "poseCount" to 0,
+            "engine" to "Native ORB-SLAM3"
+        )
 
         val analyzer = NativeOrbslam3VideoAnalyzer(context) { progress ->
             notifyFlutter("onTrajectoryPoint", mapOf("status" to progress))
@@ -670,6 +726,23 @@ class TrajectoryController(
         val file = File(directory, fileName)
         file.writeText(json)
         return file.absolutePath
+    }
+
+    private fun uriForSharePath(path: String): Uri? {
+        if (path.startsWith("content://")) {
+            return Uri.parse(path)
+        }
+
+        val file = File(path)
+        return if (file.exists()) fileUriForShare(file) else null
+    }
+
+    private fun fileUriForShare(file: File): Uri {
+        return FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            file
+        )
     }
 
     private fun safeCaptureId(): String {

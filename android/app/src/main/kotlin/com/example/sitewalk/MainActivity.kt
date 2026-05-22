@@ -52,6 +52,14 @@ class MainActivity: FlutterActivity() {
                 "stopRecording" -> {
                     cameraController.stopRecording(result)
                 }
+                "downloadLastVideo" -> {
+                    try {
+                        val videoFile = cameraController.prepareLastVideoForAnalysis()
+                        result.success(videoFile.absolutePath)
+                    } catch (error: Throwable) {
+                        result.error("VIDEO_DOWNLOAD_FAILED", error.message, null)
+                    }
+                }
                 "switchMode" -> {
                     val mode = call.argument<String>("mode")
                     cameraController.switchMode(mode, result)
@@ -82,6 +90,9 @@ class MainActivity: FlutterActivity() {
                 }
                 "exportLastTrajectory" -> {
                     trajectoryController.exportLastTrajectory(result)
+                }
+                "shareLastCapture" -> {
+                    trajectoryController.shareLastCapture(result)
                 }
                 else -> {
                     result.notImplemented()

@@ -790,16 +790,14 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
     presenter: UIViewController?,
     result: @escaping FlutterResult
   ) {
-    guard !points.isEmpty else {
-      result(FlutterError(code: "NO_TRAJECTORY", message: "No trajectory has been captured yet", details: nil))
-      return
-    }
     guard let presenter else {
       result(FlutterError(code: "NO_PRESENTER", message: "Could not open the iOS share sheet", details: nil))
       return
     }
 
-    export(lastPayload())
+    if !points.isEmpty {
+      export(lastPayload())
+    }
 
     var shareURLs: [URL] = []
     if let exportPath, FileManager.default.fileExists(atPath: exportPath) {
@@ -815,7 +813,7 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
     }
 
     guard !shareURLs.isEmpty else {
-      result(FlutterError(code: "NO_EXPORT_FILES", message: "No exported JSON or downloaded video file was found", details: nil))
+      result(FlutterError(code: "NO_EXPORT_FILES", message: "No trajectory JSON or downloaded video file was found", details: nil))
       return
     }
 

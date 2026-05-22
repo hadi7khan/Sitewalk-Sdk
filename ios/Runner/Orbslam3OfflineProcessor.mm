@@ -14,6 +14,14 @@
 static NSString * const SitewalkOrbslam3ErrorDomain = @"com.example.sitewalk.orbslam3";
 static const int SitewalkOrbslam3InputWidth = 1280;
 static const int SitewalkOrbslam3InputHeight = 720;
+// Dual-fisheye 360° video: each lens is cropped to a square and resized to this size.
+// Single-lens fisheye: the full square frame is resized directly to this size.
+static const int SitewalkOrbslam3FisheyeInputSize = 640;
+// Dual-fisheye 360°: two lenses side by side → 2:1 aspect ratio.
+static const double SitewalkDualFisheyeAspectThreshold = 1.9;
+// Single-lens fisheye: square (or near-square) frame from Insta360 single-lens mode.
+// Must be large enough to distinguish from regular square social-media videos.
+static const double SitewalkSingleFisheyeMinLongSide = 2500.0;
 
 // Vocabulary is 139 MB and takes several minutes to load from text.
 // We keep one MonocularSession alive for the lifetime of the processor so
@@ -99,8 +107,29 @@ static const int SitewalkOrbslam3InputHeight = 720;
     return nil;
   }
 
+  // Auto-detect dual-fisheye 360° video and pick the matching YAML.
+  // An explicit settingsPath always overrides detection.
+  // Use MAX/MIN of width and height so we catch both landscape (5760×2880)
+  // and portrait (2880×5760) storage orientations — both have a 2:1 long/short ratio.
+  NSString *defaultSettingsFilename = @"insta360_perspective_monocular";
+  if (settingsPath == nil || settingsPath.length == 0) {
+    AVAssetTrack *detectionTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (detectionTrack != nil) {
+      CGSize sz = detectionTrack.naturalSize;
+      CGFloat longSide  = MAX(sz.width, sz.height);
+      CGFloat shortSide = MIN(sz.width, sz.height);
+      CGFloat ratio = shortSide > 0 ? longSide / shortSide : 0;
+      if (ratio > SitewalkDualFisheyeAspectThreshold) {
+        // Dual-fisheye 360°: two lenses side by side (5760×2880, etc.)
+        defaultSettingsFilename = @"insta360_x5_fisheye";
+      } else if (ratio < 1.2 && longSide >= SitewalkSingleFisheyeMinLongSide) {
+        // Single fisheye lens: square/near-square format (e.g. 3840×3840 from Insta360 single-lens mode)
+        defaultSettingsFilename = @"insta360_x5_fisheye";
+      }
+    }
+  }
   NSString *resolvedSettingsPath = [self.class resolveResourcePath:settingsPath
-                                                          filename:@"insta360_perspective_monocular"
+                                                          filename:defaultSettingsFilename
                                                          extension:@"yaml"];
   NSString *resolvedVocabularyPath = [self.class resolveResourcePath:vocabularyPath
                                                             filename:@"ORBvoc"
@@ -195,10 +224,57 @@ static const int SitewalkOrbslam3InputHeight = 720;
     return nil;
   }
 
+  // Detect fisheye video format. Two cases:
+  //  1. Dual-fisheye 360°: 2:1 aspect ratio (e.g. 5760×2880). Crop one lens → 640×640.
+  //  2. Single-lens fisheye: square/near-square, large dimensions (e.g. 3840×3840).
+  //     Resize the full frame → 640×640. Same KB8 YAML as dual-fisheye.
+  const CGSize videoNaturalSize = videoTrack.naturalSize;
+  const CGFloat _longSide  = MAX(videoNaturalSize.width, videoNaturalSize.height);
+  const CGFloat _shortSide = MIN(videoNaturalSize.width, videoNaturalSize.height);
+  const CGFloat _aspectRatio = _shortSide > 0 ? _longSide / _shortSide : 0;
+  const BOOL isDualFisheyeVideo    = _aspectRatio > SitewalkDualFisheyeAspectThreshold;
+  const BOOL isSingleFisheyeVideo  = !isDualFisheyeVideo && _aspectRatio < 1.2
+                                      && _longSide >= SitewalkSingleFisheyeMinLongSide;
+  const BOOL isFisheyeVideo        = isDualFisheyeVideo || isSingleFisheyeVideo;
+  const int targetWidth  = isFisheyeVideo ? SitewalkOrbslam3FisheyeInputSize : SitewalkOrbslam3InputWidth;
+  const int targetHeight = isFisheyeVideo ? SitewalkOrbslam3FisheyeInputSize : SitewalkOrbslam3InputHeight;
+
+  // AVAssetReader delivers raw pixel buffers WITHOUT applying preferredTransform.
+  // Derive the rotation we must apply ourselves so ORB-SLAM3 receives frames in
+  // the same orientation as the camera calibration YAML assumes.
+  const CGAffineTransform preferredTransform = videoTrack.preferredTransform;
+  const double transformAngleDeg = atan2(preferredTransform.b, preferredTransform.a) * 180.0 / M_PI;
+  const int rotationDegrees = (((int)round(transformAngleDeg) % 360) + 360) % 360;
+  int cvRotateCode = -1;
+  if (rotationDegrees == 90)       cvRotateCode = cv::ROTATE_90_CLOCKWISE;
+  else if (rotationDegrees == 180) cvRotateCode = cv::ROTATE_180;
+  else if (rotationDegrees == 270) cvRotateCode = cv::ROTATE_90_COUNTERCLOCKWISE;
+
   sitewalk_orbslam3_ios::RunOptions options;
   options.vocabularyPath = vocabularyPath.UTF8String ?: "";
   options.settingsPath = settingsPath.UTF8String ?: "";
   options.fps = fps > 0 ? fps : 10.0;
+
+  if (progress) {
+    NSString *rotationNote = rotationDegrees > 0
+        ? [NSString stringWithFormat:@", correcting %d° rotation", rotationDegrees]
+        : @"";
+    NSString *modeMsg;
+    if (isDualFisheyeVideo) {
+      modeMsg = [NSString stringWithFormat:
+          @"Detected dual-fisheye 360° video (%.0f×%.0f) — cropping one lens → KannalaBrandt8%@",
+          videoNaturalSize.width, videoNaturalSize.height, rotationNote];
+    } else if (isSingleFisheyeVideo) {
+      modeMsg = [NSString stringWithFormat:
+          @"Detected single-lens fisheye video (%.0f×%.0f) — full frame → KannalaBrandt8%@",
+          videoNaturalSize.width, videoNaturalSize.height, rotationNote];
+    } else {
+      modeMsg = [NSString stringWithFormat:
+          @"Detected perspective video (%.0f×%.0f) — using PinHole model%@",
+          videoNaturalSize.width, videoNaturalSize.height, rotationNote];
+    }
+    progress(modeMsg);
+  }
 
   // Reuse the cached session if the vocab and settings paths match so the
   // 139 MB vocabulary does not have to be reloaded from disk on every video.
@@ -259,8 +335,11 @@ static const int SitewalkOrbslam3InputHeight = 720;
 
 	  const double sampleInterval = 1.0 / MAX(options.fps, 0.001);
 	  double nextSampleTimestamp = 0.0;
+	  double firstTimestamp = -1.0;
 	  NSUInteger decodedFrames = 0;
 	  NSUInteger fedFrames = 0;
+	  NSUInteger consecutiveFailures = 0;
+	  BOOL reportedCalibrationWarning = NO;
 	  NSMutableArray<NSDictionary *> *trajectory = [NSMutableArray array];
 
   const double videoDuration = CMTimeGetSeconds(asset.duration);
@@ -281,6 +360,8 @@ static const int SitewalkOrbslam3InputHeight = 720;
       if (!isfinite(timestamp)) {
         timestamp = (double)decodedFrames / options.fps;
       }
+      if (firstTimestamp < 0.0) firstTimestamp = timestamp;
+      timestamp -= firstTimestamp;
 
 	      if (fedFrames > 0 && timestamp + 0.0001 < nextSampleTimestamp) {
 	        CFRelease(sampleBuffer);
@@ -316,31 +397,54 @@ static const int SitewalkOrbslam3InputHeight = 720;
 	      sitewalk_orbslam3_ios::PoseSample pose;
 	      bool tracked = false;
 	      if (baseAddress != nil && width > 0 && height > 0 && bytesPerRow >= width) {
-	        cv::Mat decodedImage((int)height, (int)width, CV_8UC1, baseAddress, bytesPerRow);
+	        cv::Mat rawFrame((int)height, (int)width, CV_8UC1, baseAddress, bytesPerRow);
+	        cv::Mat decodedImage;
+	        if (cvRotateCode >= 0) {
+	          cv::rotate(rawFrame, decodedImage, cvRotateCode);
+	        } else {
+	          decodedImage = rawFrame;
+	        }
+	        const int frameWidth  = decodedImage.cols;
+	        const int frameHeight = decodedImage.rows;
 	        cv::Mat orbslamInput;
-	        if ((int)width == SitewalkOrbslam3InputWidth && (int)height == SitewalkOrbslam3InputHeight) {
+	        if (isSingleFisheyeVideo) {
+	          // Single fisheye lens (square format, e.g. 3840×3840): resize the full frame directly.
+	          cv::resize(decodedImage, orbslamInput, cv::Size(targetWidth, targetHeight), 0, 0, cv::INTER_AREA);
+	        } else if (isDualFisheyeVideo) {
+	          // Dual-fisheye: two lenses side by side (landscape 2:1) or stacked (portrait 1:2).
+	          // Crop the first lens as a square from the origin corner.
+	          const int lensSize = (frameWidth >= frameHeight)
+	              ? MIN(frameWidth / 2, frameHeight)   // landscape: left half
+	              : MIN(frameWidth, frameHeight / 2);  // portrait: top half
+	          cv::Mat firstLens = decodedImage(cv::Rect(0, 0, lensSize, lensSize));
+	          cv::resize(firstLens, orbslamInput, cv::Size(targetWidth, targetHeight), 0, 0, cv::INTER_AREA);
+	        } else if (frameWidth == targetWidth && frameHeight == targetHeight) {
 	          orbslamInput = decodedImage;
 	        } else {
-	          const double targetAspect = (double)SitewalkOrbslam3InputWidth / (double)SitewalkOrbslam3InputHeight;
-	          int cropWidth = (int)width;
-	          int cropHeight = (int)height;
+	          const double targetAspect = (double)targetWidth / (double)targetHeight;
+	          int cropWidth  = frameWidth;
+	          int cropHeight = frameHeight;
 	          if ((double)cropWidth / (double)cropHeight > targetAspect) {
 	            cropWidth = (int)llround((double)cropHeight * targetAspect);
 	          } else {
 	            cropHeight = (int)llround((double)cropWidth / targetAspect);
 	          }
-	          cropWidth = MAX(1, MIN(cropWidth, (int)width));
-	          cropHeight = MAX(1, MIN(cropHeight, (int)height));
-	          const int cropX = MAX(0, ((int)width - cropWidth) / 2);
-	          const int cropY = MAX(0, ((int)height - cropHeight) / 2);
+	          cropWidth  = MAX(1, MIN(cropWidth,  frameWidth));
+	          cropHeight = MAX(1, MIN(cropHeight, frameHeight));
+	          const int cropX = MAX(0, (frameWidth  - cropWidth)  / 2);
+	          const int cropY = MAX(0, (frameHeight - cropHeight) / 2);
 	          cv::Mat cropped = decodedImage(cv::Rect(cropX, cropY, cropWidth, cropHeight));
-	          cv::resize(
-	              cropped,
-	              orbslamInput,
-	              cv::Size(SitewalkOrbslam3InputWidth, SitewalkOrbslam3InputHeight),
-	              0,
-	              0,
-	              cv::INTER_AREA);
+	          cv::resize(cropped, orbslamInput, cv::Size(targetWidth, targetHeight), 0, 0, cv::INTER_AREA);
+	        }
+	        if (fedFrames == 0) {
+	          NSString *dimMsg = [NSString stringWithFormat:
+	              @"Feeding ORB-SLAM3: raw pixel buffer %zu×%zu (stride %zu) → "
+	               "rotated %d×%d → SLAM input %d×%d",
+	              width, height, bytesPerRow,
+	              frameWidth, frameHeight,
+	              orbslamInput.cols, orbslamInput.rows];
+	          NSLog(@"[Orbslam3] %@", dimMsg);
+	          if (progress) progress(dimMsg);
 	        }
 	        fedFrames += 1;
 	        tracked = session.track_monochrome_frame(
@@ -355,6 +459,7 @@ static const int SitewalkOrbslam3InputHeight = 720;
       CFRelease(sampleBuffer);
 
 	      if (tracked) {
+	        consecutiveFailures = 0;
 	        [trajectory addObject:@{
           @"tx": @(pose.tx),
           @"ty": @(pose.ty),
@@ -365,6 +470,12 @@ static const int SitewalkOrbslam3InputHeight = 720;
           @"qw": @(pose.qw),
           @"timestamp": @(pose.timestampSeconds)
         }];
+      } else if (fedFrames > 0) {
+        consecutiveFailures += 1;
+        if (progress && !reportedCalibrationWarning && consecutiveFailures >= 10) {
+          reportedCalibrationWarning = YES;
+          progress(@"Warning: tracking lost for 10+ consecutive frames — camera calibration may not match this video. Check that the correct YAML is selected and consider running a checkerboard calibration.");
+        }
       }
       if (progress && decodedFrames % progressInterval == 0) {
         int pct = (int)MIN(99, (decodedFrames * 100) / estimatedFrames);

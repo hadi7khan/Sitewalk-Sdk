@@ -292,6 +292,11 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
           const Duration(minutes: 5),
         );
         videoPath = downloadedPath?.toString();
+        if (videoPath != null && videoPath.isNotEmpty) {
+          setState(() {
+            _hasLastVideo = true;
+          });
+        }
       } on PlatformException catch (e) {
         _showSnackBar('Recorded video is not local yet: ${e.message}');
       } on TimeoutException {
@@ -406,9 +411,20 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
       _isTrajectoryActive = false;
       final samples = (_lastTrajectory?['trajectory'] as List?)?.length ?? 0;
       final source = _lastTrajectory?['source']?.toString() ?? 'unknown';
+      final videoPath = _lastTrajectory?['videoPath']?.toString();
+      final metadata = _lastTrajectory?['metadata'];
+      final metadataVideoPath = metadata is Map
+          ? metadata['videoPath']?.toString()
+          : null;
       _hasLastTrajectory = samples > 0;
+      _hasLastVideo =
+          _hasLastVideo ||
+          (videoPath != null && videoPath.isNotEmpty) ||
+          (metadataVideoPath != null && metadataVideoPath.isNotEmpty);
       _trajectoryStatus = samples > 0
           ? '$samples samples captured ($source)'
+          : _hasLastVideo
+          ? 'Video ready, no path captured ($source)'
           : 'No path captured ($source)';
     });
   }
@@ -573,7 +589,10 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           const Text('Trajectory:'),
-                          Text(_trajectoryStatus),
+                          Text(
+                            _trajectoryStatus,
+                            style: TextStyle(fontSize: 10),
+                          ),
                         ],
                       ),
                     ],
@@ -753,7 +772,10 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
               const SizedBox(height: 12),
 
               ElevatedButton.icon(
-                onPressed: _hasLastTrajectory ? _shareLastCapture : null,
+                onPressed:
+                    (_hasLastTrajectory || _hasLastVideo) && !_isRecording
+                    ? _shareLastCapture
+                    : null,
                 icon: const Icon(Icons.ios_share),
                 label: const Text('Share Capture'),
                 style: ElevatedButton.styleFrom(

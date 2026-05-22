@@ -1,0 +1,49 @@
+%YAML:1.0
+---
+File.version: "1.0"
+
+# Insta360 X5 fisheye — calibrated from checkerboard video.
+#
+# Applies to BOTH video formats:
+#   - Dual-fisheye 360° (5760×2880): left lens cropped to square → resized to 640×640
+#   - Single-lens fisheye (3840×3840): full frame resized to 640×640
+#
+# Camera model: KannalaBrandt8
+#   Projection: r(θ) = θ + k1*θ³ + k2*θ⁵ + k3*θ⁷ + k4*θ⁹
+#
+# fx/fy/cx/cy measured from checkerboard (22 frames, 2026-05-21).
+# k1-k4: 2-parameter model (k3=k4 fixed to 0). The Insta360 X5 is very close to
+# equidistant so k1≈0, k2≈0.008. Monotonic across full FOV — safe for ORB-SLAM3.
+# The 4-parameter fit was non-monotonic above 81° and caused zero poses tracked.
+Camera.type: "KannalaBrandt8"
+Camera1.fx: 179.9402
+Camera1.fy: 181.5574
+Camera1.cx: 316.2034
+Camera1.cy: 319.9575
+Camera1.k1: 0.000272
+Camera1.k2: 0.008435
+Camera1.k3: 0.000000
+Camera1.k4: 0.000000
+
+Camera.width: 640
+Camera.height: 640
+Camera.fps: 10
+Camera.RGB: 1
+
+# 8 pyramid levels matches the desktop proof configuration that gave correct results.
+ORBextractor.nFeatures: 1500
+ORBextractor.scaleFactor: 1.2
+ORBextractor.nLevels: 8
+ORBextractor.iniThFAST: 20
+ORBextractor.minThFAST: 3
+
+Viewer.KeyFrameSize: 0.05
+Viewer.KeyFrameLineWidth: 1.0
+Viewer.GraphLineWidth: 0.9
+Viewer.PointSize: 2.0
+Viewer.CameraSize: 0.08
+Viewer.CameraLineWidth: 3.0
+Viewer.ViewpointX: 0.0
+Viewer.ViewpointY: -0.7
+Viewer.ViewpointZ: -1.8
+Viewer.ViewpointF: 500.0

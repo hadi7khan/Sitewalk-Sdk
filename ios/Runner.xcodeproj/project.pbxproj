@@ -12,6 +12,7 @@
 		A10000000000000000000001 /* Orbslam3OfflineProcessor.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000003 /* Orbslam3OfflineProcessor.mm */; };
 		A10000000000000000000005 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000004 /* AVFoundation.framework */; };
 		A10000000000000000000006 /* insta360_perspective_monocular.yaml in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000007 /* insta360_perspective_monocular.yaml */; };
+		A1000000000000000000000E /* insta360_x5_fisheye.yaml in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000000F /* insta360_x5_fisheye.yaml */; };
 		A10000000000000000000008 /* libsitewalk_orbslam3_ios.a in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000009 /* libsitewalk_orbslam3_ios.a */; };
 		A1000000000000000000000A /* opencv2.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A1000000000000000000000B /* opencv2.framework */; };
 		A1000000000000000000000C /* ORBvoc.txt in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000000D /* ORBvoc.txt */; };
@@ -55,6 +56,7 @@
 		A10000000000000000000003 /* Orbslam3OfflineProcessor.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = Orbslam3OfflineProcessor.mm; sourceTree = "<group>"; };
 		A10000000000000000000004 /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		A10000000000000000000007 /* insta360_perspective_monocular.yaml */ = {isa = PBXFileReference; lastKnownFileType = text.yaml; name = insta360_perspective_monocular.yaml; path = ../Orbslam3/Config/insta360_perspective_monocular.yaml; sourceTree = "<group>"; };
+		A1000000000000000000000F /* insta360_x5_fisheye.yaml */ = {isa = PBXFileReference; lastKnownFileType = text.yaml; name = insta360_x5_fisheye.yaml; path = ../Orbslam3/Config/insta360_x5_fisheye.yaml; sourceTree = "<group>"; };
 		A10000000000000000000009 /* libsitewalk_orbslam3_ios.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; name = libsitewalk_orbslam3_ios.a; path = ../Orbslam3/build/iphoneos/Release-iphoneos/libsitewalk_orbslam3_ios.a; sourceTree = "<group>"; };
 		A1000000000000000000000B /* opencv2.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = opencv2.framework; path = ../Orbslam3/ThirdParty/OpenCV/opencv2.framework; sourceTree = "<group>"; };
 		A1000000000000000000000D /* ORBvoc.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = ORBvoc.txt; path = ../Orbslam3/Vocabulary/ORBvoc.txt; sourceTree = "<group>"; };
@@ -171,6 +173,7 @@
 				A10000000000000000000002 /* Orbslam3OfflineProcessor.h */,
 				A10000000000000000000003 /* Orbslam3OfflineProcessor.mm */,
 				A10000000000000000000007 /* insta360_perspective_monocular.yaml */,
+				A1000000000000000000000F /* insta360_x5_fisheye.yaml */,
 				A1000000000000000000000D /* ORBvoc.txt */,
 			);
 			path = Runner;
@@ -290,6 +293,7 @@
 				97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */,
 				97C146FC1CF9000F007C117D /* Main.storyboard in Resources */,
 				A10000000000000000000006 /* insta360_perspective_monocular.yaml in Resources */,
+				A1000000000000000000000E /* insta360_x5_fisheye.yaml in Resources */,
 				A1000000000000000000000C /* ORBvoc.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -29,6 +29,9 @@ static const double SitewalkDualFisheyeAspectThreshold = 1.9;
 // Must be large enough to distinguish from regular square social-media videos.
 static const double SitewalkSingleFisheyeMinLongSide = 2500.0;
 static const double SitewalkImageExtractionIntervalSeconds = 4.0;
+// Monocular ORB-SLAM scale is arbitrary. In current iPhone/Insta360 captures,
+// 0.45 SLAM units gives roughly the backend target density of ~45 images/min.
+static const double SitewalkImageExtractionDistance = 0.45;
 static const CGFloat SitewalkExtractedImageJpegQuality = 0.86;
 static const int SitewalkExtractedPanoImageWidth = 4096;
 static const int SitewalkExtractedPanoImageHeight = 2048;
@@ -587,6 +590,7 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
   NSError *imageError = nil;
   NSArray<NSDictionary *> *imageSamples = [self.class extractImagesFromAsset:asset
                                                                    captureId:captureId
+                                                                  trajectory:trajectory
                                                              intervalSeconds:SitewalkImageExtractionIntervalSeconds
                                                                     progress:progress
                                                                        error:&imageError] ?: @[];
@@ -611,7 +615,9 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
     @"poseCount": @(trajectory.count),
     @"trajectoryDistance": @([self.class trajectoryDistance:trajectory]),
     @"warning": @"Monocular ORB-SLAM3 scale is arbitrary unless calibrated/scaled.",
-    @"imageIntervalSeconds": @(SitewalkImageExtractionIntervalSeconds),
+    @"imageSamplingMode": @"distance",
+    @"imageDistance": @(SitewalkImageExtractionDistance),
+    @"imageFallbackIntervalSeconds": @(SitewalkImageExtractionIntervalSeconds),
     @"imageCount": @(imageSamples.count),
     @"imageExtractionMode": (imageSamples.count > 0 && [@"equirectangular" isEqualToString:imageSamples.firstObject[@"projection"]])
         ? @"insta360_stitched_equirectangular" : @"avfoundation_raw_fisheye",
@@ -646,6 +652,7 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
 
 + (nullable NSArray<NSDictionary *> *)extractImagesFromAsset:(AVAsset *)asset
                                                    captureId:(NSString *)captureId
+                                                  trajectory:(NSArray<NSDictionary *> *)trajectory
                                              intervalSeconds:(double)intervalSeconds
                                                     progress:(nullable void(^)(NSString *status))progress
                                                        error:(NSError **)error {
@@ -687,11 +694,18 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
   }
 
   const double step = MAX(intervalSeconds, 0.1);
-  NSUInteger expectedCount = (NSUInteger)floor(duration / step) + 1;
-  NSLog(@"[Sitewalk] extractImages: video %.1fs, step %.1fs, ~%lu frames, dir=%@",
-        duration, step, (unsigned long)expectedCount, imageDirectory.path);
+  NSArray<NSNumber *> *sampleTimestamps = [self imageTimestampsFromTrajectory:trajectory
+                                                                  minDistance:SitewalkImageExtractionDistance
+                                                                     duration:duration];
+  NSUInteger expectedCount = sampleTimestamps.count > 0
+      ? sampleTimestamps.count
+      : (NSUInteger)floor(duration / step) + 1;
+  NSLog(@"[Sitewalk] extractImages: video %.1fs, distance %.2f, %lu distance frames, fallback step %.1fs, dir=%@",
+        duration, SitewalkImageExtractionDistance, (unsigned long)sampleTimestamps.count, step, imageDirectory.path);
   if (progress != nil) {
-    progress([NSString stringWithFormat:@"Extracting %lu images from video...", (unsigned long)expectedCount]);
+    progress(sampleTimestamps.count > 0
+        ? [NSString stringWithFormat:@"Extracting %lu distance-based images from video...", (unsigned long)expectedCount]
+        : [NSString stringWithFormat:@"Extracting %lu time-based images from video...", (unsigned long)expectedCount]);
   }
 
 #if __has_include(<INSCoreMedia/INSCoreMedia.h>)
@@ -705,6 +719,7 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
     NSArray<NSDictionary *> *stitchedSamples = [self extractJpegFramesFromAsset:stitchedAsset
                                                                  imageDirectory:imageDirectory
                                                                 intervalSeconds:step
+                                                                     timestamps:sampleTimestamps
                                                                      projection:@"equirectangular"
                                                                          prefix:@"pano"
                                                                        progress:progress
@@ -755,6 +770,7 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
   return [self extractJpegFramesFromAsset:asset
                            imageDirectory:imageDirectory
                           intervalSeconds:step
+                                timestamps:sampleTimestamps
                                projection:@"raw_fisheye"
                                    prefix:@"frame"
                                  progress:progress
@@ -878,6 +894,7 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
 + (nullable NSArray<NSDictionary *> *)extractJpegFramesFromAsset:(AVAsset *)asset
                                                   imageDirectory:(NSURL *)imageDirectory
                                                  intervalSeconds:(double)step
+                                                     timestamps:(NSArray<NSNumber *> *)timestamps
                                                       projection:(NSString *)projection
                                                           prefix:(NSString *)prefix
                                                         progress:(nullable void(^)(NSString *status))progress
@@ -886,7 +903,22 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
   if (!isfinite(duration) || duration <= 0) {
     return @[];
   }
-  const NSUInteger expectedCount = (NSUInteger)floor(duration / step) + 1;
+  NSMutableArray<NSNumber *> *requestedTimestamps = [NSMutableArray array];
+  if (timestamps.count > 0) {
+    for (NSNumber *timestamp in timestamps) {
+      double seconds = timestamp.doubleValue;
+      if (isfinite(seconds) && seconds >= 0 && seconds <= duration + 0.001) {
+        [requestedTimestamps addObject:@(MIN(seconds, duration))];
+      }
+    }
+  }
+  if (requestedTimestamps.count == 0) {
+    for (double timestamp = 0.0; timestamp <= duration + 0.001; timestamp += step) {
+      [requestedTimestamps addObject:@(MIN(timestamp, duration))];
+    }
+  }
+
+  const NSUInteger expectedCount = requestedTimestamps.count;
   NSMutableArray<NSDictionary *> *samples = [NSMutableArray array];
   NSUInteger index = 0;
 
@@ -898,8 +930,9 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
   // Scale down to a manageable size while preserving aspect ratio.
   generator.maximumSize = CGSizeMake(SitewalkExtractedPanoImageWidth, SitewalkExtractedPanoImageHeight);
 
-  for (double timestamp = 0.0; timestamp <= duration + 0.001; timestamp += step) {
+  for (NSNumber *timestampNumber in requestedTimestamps) {
     @autoreleasepool {
+      double timestamp = timestampNumber.doubleValue;
       CMTime requestedTime = CMTimeMakeWithSeconds(timestamp, 600);
       CMTime actualTime    = kCMTimeZero;
       NSError *genError    = nil;
@@ -965,6 +998,53 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
               (unsigned long)samples.count, projection]);
   }
   return samples;
+}
+
++ (NSArray<NSNumber *> *)imageTimestampsFromTrajectory:(NSArray<NSDictionary *> *)points
+                                           minDistance:(double)minDistance
+                                              duration:(double)duration {
+  if (points.count == 0 || !isfinite(duration) || duration <= 0) {
+    return @[];
+  }
+
+  NSMutableArray<NSNumber *> *timestamps = [NSMutableArray array];
+  NSDictionary *last = nil;
+  for (NSDictionary *point in points) {
+    NSNumber *tx = point[@"tx"];
+    NSNumber *ty = point[@"ty"];
+    NSNumber *tz = point[@"tz"];
+    NSNumber *timestamp = point[@"timestamp"];
+    if (![tx isKindOfClass:NSNumber.class] ||
+        ![ty isKindOfClass:NSNumber.class] ||
+        ![tz isKindOfClass:NSNumber.class] ||
+        ![timestamp isKindOfClass:NSNumber.class]) {
+      continue;
+    }
+
+    double seconds = timestamp.doubleValue;
+    if (!isfinite(seconds) || seconds < 0 || seconds > duration + 0.5) {
+      continue;
+    }
+
+    if (last == nil) {
+      [timestamps addObject:@(MIN(seconds, duration))];
+      last = point;
+      continue;
+    }
+
+    double dx = tx.doubleValue - [last[@"tx"] doubleValue];
+    double dy = ty.doubleValue - [last[@"ty"] doubleValue];
+    double dz = tz.doubleValue - [last[@"tz"] doubleValue];
+    double distance = sqrt(dx * dx + dy * dy + dz * dz);
+    if (isfinite(distance) && distance >= minDistance) {
+      [timestamps addObject:@(MIN(seconds, duration))];
+      last = point;
+    }
+  }
+
+  NSLog(@"[Sitewalk] extractImages: selected %lu/%lu trajectory timestamps at distance %.2f",
+        (unsigned long)timestamps.count, (unsigned long)points.count, minDistance);
+  return timestamps;
 }
 
 + (BOOL)writeJpegImage:(CGImageRef)imageRef

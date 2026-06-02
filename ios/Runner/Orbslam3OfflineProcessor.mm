@@ -2,6 +2,12 @@
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
+#import <UIKit/UIKit.h>
+
+#if __has_include(<INSCoreMedia/INSCoreMedia.h>)
+#import <INSCoreMedia/INSCoreMedia.h>
+#endif
 
 #include <float.h>
 #include <math.h>
@@ -22,6 +28,15 @@ static const double SitewalkDualFisheyeAspectThreshold = 1.9;
 // Single-lens fisheye: square (or near-square) frame from Insta360 single-lens mode.
 // Must be large enough to distinguish from regular square social-media videos.
 static const double SitewalkSingleFisheyeMinLongSide = 2500.0;
+static const double SitewalkImageExtractionIntervalSeconds = 4.0;
+static const CGFloat SitewalkExtractedImageJpegQuality = 0.86;
+static const int SitewalkExtractedPanoImageWidth = 4096;
+static const int SitewalkExtractedPanoImageHeight = 2048;
+static const NSUInteger SitewalkMinimumJpegByteCount = 4096;
+static const int SitewalkStitchedVideoBitrate = 40 * 1024 * 1024;
+// The INSCoreMedia offscreen stitched extractor is disabled because it can
+// crash on-device while processing downloaded dual-track X5 video.
+static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
 
 // Vocabulary is 139 MB and takes several minutes to load from text.
 // We keep one MonocularSession alive for the lifetime of the processor so
@@ -35,6 +50,48 @@ static const double SitewalkSingleFisheyeMinLongSide = 2500.0;
 #endif
 }
 @end
+
+#if __has_include(<INSCoreMedia/INSCoreMedia.h>)
+@interface SitewalkExportSimplifyDelegate : NSObject <INSRExporter2ManagerDelegate>
+@property(nonatomic, strong) dispatch_semaphore_t semaphore;
+@property(nonatomic, strong, nullable) NSError *error;
+@property(nonatomic) INSExporter2State state;
+@property(nonatomic) float progress;
+@property(nonatomic) BOOL finished;
+@end
+
+@implementation SitewalkExportSimplifyDelegate
+- (instancetype)init {
+  self = [super init];
+  if (self != nil) {
+    _semaphore = dispatch_semaphore_create(0);
+    _state = INSExporter2StateInterrupt;
+    _progress = 0;
+    _finished = NO;
+  }
+  return self;
+}
+
+- (void)exporter2Manager:(INSExporter2Manager *)manager progress:(float)progress {
+  self.progress = progress;
+}
+
+- (void)exporter2Manager:(INSExporter2Manager *)manager state:(INSExporter2State)state error:(NSError *)error {
+  self.state = state;
+  self.error = error;
+  self.finished = YES;
+  dispatch_semaphore_signal(self.semaphore);
+}
+
+- (void)exporter2Manager:(INSExporter2Manager *)manager
+           correctOffset:(NSString *)correctOffset
+                errorNum:(int)errorNum
+                totalNum:(int)totalNum
+               clipIndex:(int)clipIndex
+                    type:(NSString *)type {
+}
+@end
+#endif
 
 @implementation Orbslam3OfflineProcessor
 
@@ -527,6 +584,52 @@ static const double SitewalkSingleFisheyeMinLongSide = 2500.0;
     durationSeconds = @(0);
   }
 
+  NSError *imageError = nil;
+  NSArray<NSDictionary *> *imageSamples = [self.class extractImagesFromAsset:asset
+                                                                   captureId:captureId
+                                                             intervalSeconds:SitewalkImageExtractionIntervalSeconds
+                                                                    progress:progress
+                                                                       error:&imageError] ?: @[];
+  NSMutableArray<NSString *> *imagePaths = [NSMutableArray arrayWithCapacity:imageSamples.count];
+  for (NSDictionary *sample in imageSamples) {
+    NSString *path = sample[@"path"];
+    if ([path isKindOfClass:NSString.class] && path.length > 0) {
+      [imagePaths addObject:path];
+    }
+  }
+
+  NSMutableDictionary *metadata = [@{
+    @"engine": @"ORB-SLAM3 iOS offline monocular",
+    @"videoPath": videoPath,
+    @"settingsPath": settingsPath,
+    @"vocabularyPath": vocabularyPath,
+    @"frameFps": @(options.fps),
+    @"decodedFrameCount": @(decodedFrames),
+    @"fedFrameCount": @(fedFrames),
+    @"orbslamInputWidth": @(SitewalkOrbslam3InputWidth),
+    @"orbslamInputHeight": @(SitewalkOrbslam3InputHeight),
+    @"poseCount": @(trajectory.count),
+    @"trajectoryDistance": @([self.class trajectoryDistance:trajectory]),
+    @"warning": @"Monocular ORB-SLAM3 scale is arbitrary unless calibrated/scaled.",
+    @"imageIntervalSeconds": @(SitewalkImageExtractionIntervalSeconds),
+    @"imageCount": @(imageSamples.count),
+    @"imageExtractionMode": (imageSamples.count > 0 && [@"equirectangular" isEqualToString:imageSamples.firstObject[@"projection"]])
+        ? @"insta360_stitched_equirectangular" : @"avfoundation_raw_fisheye",
+    @"imageProjection": (imageSamples.count > 0)
+        ? (imageSamples.firstObject[@"projection"] ?: @"unknown") : @"none"
+  } mutableCopy];
+  if (imageSamples.count > 0) {
+    metadata[@"imageSamples"] = imageSamples;
+    metadata[@"imagePaths"] = imagePaths;
+    NSString *firstPath = imagePaths.firstObject;
+    if (firstPath.length > 0) {
+      metadata[@"imageDirectory"] = [firstPath stringByDeletingLastPathComponent];
+    }
+  }
+  if (imageError != nil) {
+    metadata[@"imageExtractionWarning"] = imageError.localizedDescription;
+  }
+
   return @{
     @"captureId": captureId ?: @"",
     @"source": @"orbslam3_ios",
@@ -534,22 +637,441 @@ static const double SitewalkSingleFisheyeMinLongSide = 2500.0;
     @"endedAt": durationSeconds,
     @"trajectory": trajectory,
     @"coordinates": coordinates,
+    @"imagePaths": imagePaths,
+    @"imageSamples": imageSamples,
     @"exportPath": @"",
-    @"metadata": @{
-      @"engine": @"ORB-SLAM3 iOS offline monocular",
-      @"videoPath": videoPath,
-      @"settingsPath": settingsPath,
-      @"vocabularyPath": vocabularyPath,
-	      @"frameFps": @(options.fps),
-	      @"decodedFrameCount": @(decodedFrames),
-	      @"fedFrameCount": @(fedFrames),
-	      @"orbslamInputWidth": @(SitewalkOrbslam3InputWidth),
-	      @"orbslamInputHeight": @(SitewalkOrbslam3InputHeight),
-	      @"poseCount": @(trajectory.count),
-      @"trajectoryDistance": @([self.class trajectoryDistance:trajectory]),
-      @"warning": @"Monocular ORB-SLAM3 scale is arbitrary unless calibrated/scaled."
-    }
+    @"metadata": metadata
   };
+}
+
++ (nullable NSArray<NSDictionary *> *)extractImagesFromAsset:(AVAsset *)asset
+                                                   captureId:(NSString *)captureId
+                                             intervalSeconds:(double)intervalSeconds
+                                                    progress:(nullable void(^)(NSString *status))progress
+                                                       error:(NSError **)error {
+  const double duration = CMTimeGetSeconds(asset.duration);
+  if (!isfinite(duration) || duration <= 0) {
+    return @[];
+  }
+
+  NSError *directoryError = nil;
+  NSURL *baseURL = [NSFileManager.defaultManager URLForDirectory:NSDocumentDirectory
+                                                       inDomain:NSUserDomainMask
+                                              appropriateForURL:nil
+                                                         create:YES
+                                                          error:&directoryError];
+  if (baseURL == nil) {
+    if (error != nil) *error = directoryError;
+    return nil;
+  }
+
+  NSString *safeCaptureId = [(captureId.length > 0
+      ? captureId
+      : [NSString stringWithFormat:@"%ld", (long)NSDate.date.timeIntervalSince1970]) copy];
+  safeCaptureId = [safeCaptureId stringByReplacingOccurrencesOfString:@"[^A-Za-z0-9._-]"
+                                                           withString:@"_"
+                                                              options:NSRegularExpressionSearch
+                                                                range:NSMakeRange(0, safeCaptureId.length)];
+  NSURL *imageDirectory = [[[[baseURL URLByAppendingPathComponent:@"Downloads" isDirectory:YES]
+    URLByAppendingPathComponent:@"Sitewalk" isDirectory:YES]
+    URLByAppendingPathComponent:@"Captures" isDirectory:YES]
+    URLByAppendingPathComponent:safeCaptureId isDirectory:YES];
+  imageDirectory = [imageDirectory URLByAppendingPathComponent:@"Images" isDirectory:YES];
+
+  if (![NSFileManager.defaultManager createDirectoryAtURL:imageDirectory
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:&directoryError]) {
+    if (error != nil) *error = directoryError;
+    return nil;
+  }
+
+  const double step = MAX(intervalSeconds, 0.1);
+  NSUInteger expectedCount = (NSUInteger)floor(duration / step) + 1;
+  NSLog(@"[Sitewalk] extractImages: video %.1fs, step %.1fs, ~%lu frames, dir=%@",
+        duration, step, (unsigned long)expectedCount, imageDirectory.path);
+  if (progress != nil) {
+    progress([NSString stringWithFormat:@"Extracting %lu images from video...", (unsigned long)expectedCount]);
+  }
+
+#if __has_include(<INSCoreMedia/INSCoreMedia.h>)
+  NSURL *stitchedVideoURL = [self exportStitchedVideoFromAsset:asset
+                                                     captureId:safeCaptureId
+                                                imageDirectory:imageDirectory
+                                                      progress:progress
+                                                         error:error];
+  if (stitchedVideoURL != nil && [NSFileManager.defaultManager fileExistsAtPath:stitchedVideoURL.path]) {
+    AVURLAsset *stitchedAsset = [AVURLAsset URLAssetWithURL:stitchedVideoURL options:nil];
+    NSArray<NSDictionary *> *stitchedSamples = [self extractJpegFramesFromAsset:stitchedAsset
+                                                                 imageDirectory:imageDirectory
+                                                                intervalSeconds:step
+                                                                     projection:@"equirectangular"
+                                                                         prefix:@"pano"
+                                                                       progress:progress
+                                                                          error:error] ?: @[];
+    if (stitchedSamples.count > 0) {
+      NSLog(@"[Sitewalk] extractImages: extracted %lu equirectangular frames from stitched video",
+            (unsigned long)stitchedSamples.count);
+      return stitchedSamples;
+    }
+    NSLog(@"[Sitewalk] extractImages: stitched video produced 0 JPG frames; falling back to raw AVFoundation frames");
+  }
+
+  // Keep the older offscreen still-frame path behind a hard runtime gate. It can
+  // throw EXC_BAD_ACCESS on downloaded dual-track X5 videos.
+  if (SitewalkEnableExperimentalOffscreenExtraction) {
+    __block NSArray<NSDictionary *> *stitched = nil;
+    __block NSError *stitchError = nil;
+    void (^block)(void) = ^{
+      stitched = [self extractStitchedImagesFromAsset:asset
+                                           captureId:captureId
+                                                step:step
+                                      imageDirectory:imageDirectory
+                                            progress:progress
+                                               error:&stitchError];
+    };
+    if (NSThread.isMainThread) {
+      block();
+    } else {
+      dispatch_sync(dispatch_get_main_queue(), block);
+    }
+    if (stitched.count > 0) {
+      NSLog(@"[Sitewalk] extractImages: stitched %lu equirectangular frames via INSCoreMedia",
+            (unsigned long)stitched.count);
+      if (progress != nil) {
+        progress([NSString stringWithFormat:@"Extracted %lu stitched 360° images",
+                  (unsigned long)stitched.count]);
+      }
+      return stitched;
+    }
+    NSLog(@"[Sitewalk] extractImages: INSCoreMedia produced 0 frames (%@), falling back to AVAssetImageGenerator",
+          stitchError.localizedDescription ?: @"no error detail");
+    if (error != nil && *error == nil && stitchError != nil) *error = stitchError;
+  } else {
+    NSLog(@"[Sitewalk] extractImages: experimental offscreen still extraction disabled");
+  }
+#endif
+
+  return [self extractJpegFramesFromAsset:asset
+                           imageDirectory:imageDirectory
+                          intervalSeconds:step
+                               projection:@"raw_fisheye"
+                                   prefix:@"frame"
+                                 progress:progress
+                                    error:error];
+}
+
+#if __has_include(<INSCoreMedia/INSCoreMedia.h>)
++ (nullable NSURL *)exportStitchedVideoFromAsset:(AVAsset *)asset
+                                       captureId:(NSString *)captureId
+                                  imageDirectory:(NSURL *)imageDirectory
+                                        progress:(nullable void(^)(NSString *status))progress
+                                           error:(NSError **)error {
+  NSURL *inputURL = [asset isKindOfClass:AVURLAsset.class]
+      ? ((AVURLAsset *)asset).URL : nil;
+  if (inputURL == nil || inputURL.path.length == 0) {
+    return nil;
+  }
+
+  NSURL *captureDirectory = [imageDirectory URLByDeletingLastPathComponent];
+  NSURL *stitchedDirectory = [captureDirectory URLByAppendingPathComponent:@"Stitched" isDirectory:YES];
+  NSError *directoryError = nil;
+  if (![NSFileManager.defaultManager createDirectoryAtURL:stitchedDirectory
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:&directoryError]) {
+    if (error != nil && *error == nil) *error = directoryError;
+    return nil;
+  }
+
+  NSString *filename = [NSString stringWithFormat:@"%@_stitched.mp4", captureId.length > 0 ? captureId : @"capture"];
+  NSURL *outputURL = [stitchedDirectory URLByAppendingPathComponent:filename];
+  [NSFileManager.defaultManager removeItemAtURL:outputURL error:nil];
+
+  NSURL *cacheURL = [stitchedDirectory URLByAppendingPathComponent:@"Cache" isDirectory:YES];
+  [NSFileManager.defaultManager createDirectoryAtURL:cacheURL
+                        withIntermediateDirectories:YES
+                                         attributes:nil
+                                              error:nil];
+
+  if (progress != nil) {
+    progress(@"Exporting stitched 360° video...");
+  }
+  NSLog(@"[Sitewalk] stitchedExport: %@ → %@", inputURL.lastPathComponent, outputURL.lastPathComponent);
+
+  INSExportSimplify *exporter = [[INSExportSimplify alloc] initWithURLs:@[inputURL] outputUrl:outputURL];
+  exporter.width = SitewalkExtractedPanoImageWidth;
+  exporter.height = SitewalkExtractedPanoImageHeight;
+  exporter.bitrate = SitewalkStitchedVideoBitrate;
+  exporter.renderType = INSDisplayTypePlaneStitch;
+  exporter.opticalFlowType = INSOpticalFlowTypeDynamicStitch;
+  exporter.imageLayout = INSImageLayoutRespective2Images;
+  exporter.protectType = INSOffsetConvertOptionNone;
+  exporter.stabMode = INSStabilizerStabModeOff;
+  exporter.colorFusion = NO;
+  exporter.colorPlus = NO;
+  exporter.assetCachePath = cacheURL.path;
+
+  SitewalkExportSimplifyDelegate *delegate = [[SitewalkExportSimplifyDelegate alloc] init];
+  exporter.exportManagedelegate = delegate;
+
+  NSError *startError = [exporter start];
+  if (startError != nil) {
+    NSLog(@"[Sitewalk] stitchedExport: start failed: %@", startError.localizedDescription);
+    if (error != nil && *error == nil) *error = startError;
+    [exporter shutDown];
+    return nil;
+  }
+
+  const double duration = CMTimeGetSeconds(asset.duration);
+  const int64_t timeoutSeconds = (int64_t)MAX(60.0, (isfinite(duration) ? duration * 6.0 : 60.0));
+  dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, timeoutSeconds * NSEC_PER_SEC);
+  long waitResult = dispatch_semaphore_wait(delegate.semaphore, timeout);
+
+  if (waitResult != 0) {
+    NSLog(@"[Sitewalk] stitchedExport: timed out after %llds", timeoutSeconds);
+    [exporter cancel];
+    [exporter shutDown];
+    if (error != nil && *error == nil) {
+      *error = [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
+                                   code:18
+                               userInfo:@{NSLocalizedDescriptionKey: @"Timed out exporting stitched 360° video"}];
+    }
+    return nil;
+  }
+
+  NSError *exportError = delegate.error;
+  INSExporter2State state = delegate.state;
+  [exporter shutDown];
+
+  if (state != INSExporter2StateComplete) {
+    NSLog(@"[Sitewalk] stitchedExport: ended with state=%ld error=%@",
+          (long)state, exportError.localizedDescription ?: @"none");
+    if (error != nil && *error == nil) {
+      *error = exportError ?: [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
+                                                  code:19
+                                              userInfo:@{NSLocalizedDescriptionKey: @"Stitched 360° video export did not complete"}];
+    }
+    return nil;
+  }
+
+  NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:outputURL.path error:nil];
+  unsigned long long bytes = [attrs[NSFileSize] unsignedLongLongValue];
+  if (bytes < 1024 * 1024) {
+    NSLog(@"[Sitewalk] stitchedExport: output too small (%llu bytes)", bytes);
+    if (error != nil && *error == nil) {
+      *error = [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
+                                   code:20
+                               userInfo:@{NSLocalizedDescriptionKey: @"Stitched 360° video export produced no usable file"}];
+    }
+    return nil;
+  }
+
+  NSLog(@"[Sitewalk] stitchedExport: complete (%llu bytes)", bytes);
+  if (progress != nil) {
+    progress(@"Extracting 360° images from stitched video...");
+  }
+  return outputURL;
+}
+#endif
+
++ (nullable NSArray<NSDictionary *> *)extractJpegFramesFromAsset:(AVAsset *)asset
+                                                  imageDirectory:(NSURL *)imageDirectory
+                                                 intervalSeconds:(double)step
+                                                      projection:(NSString *)projection
+                                                          prefix:(NSString *)prefix
+                                                        progress:(nullable void(^)(NSString *status))progress
+                                                           error:(NSError **)error {
+  const double duration = CMTimeGetSeconds(asset.duration);
+  if (!isfinite(duration) || duration <= 0) {
+    return @[];
+  }
+  const NSUInteger expectedCount = (NSUInteger)floor(duration / step) + 1;
+  NSMutableArray<NSDictionary *> *samples = [NSMutableArray array];
+  NSUInteger index = 0;
+
+  AVAssetImageGenerator *generator = [[AVAssetImageGenerator alloc] initWithAsset:asset];
+  generator.appliesPreferredTrackTransform = YES;
+  // Use 0.5 s tolerances for fast seeking; exact seeking is slow on large files.
+  generator.requestedTimeToleranceBefore = CMTimeMakeWithSeconds(0.5, 600);
+  generator.requestedTimeToleranceAfter  = CMTimeMakeWithSeconds(0.5, 600);
+  // Scale down to a manageable size while preserving aspect ratio.
+  generator.maximumSize = CGSizeMake(SitewalkExtractedPanoImageWidth, SitewalkExtractedPanoImageHeight);
+
+  for (double timestamp = 0.0; timestamp <= duration + 0.001; timestamp += step) {
+    @autoreleasepool {
+      CMTime requestedTime = CMTimeMakeWithSeconds(timestamp, 600);
+      CMTime actualTime    = kCMTimeZero;
+      NSError *genError    = nil;
+      CGImageRef cgImage   = [generator copyCGImageAtTime:requestedTime
+                                               actualTime:&actualTime
+                                                    error:&genError];
+      if (cgImage == nil) {
+        NSLog(@"[Sitewalk] extractImages: frame at %.2fs failed: %@",
+              timestamp, genError.localizedDescription);
+        if (genError != nil && error != nil && *error == nil) {
+          *error = genError;
+        }
+        continue;
+      }
+
+      const size_t fw = CGImageGetWidth(cgImage);
+      const size_t fh = CGImageGetHeight(cgImage);
+      const long   ms = llround(CMTimeGetSeconds(actualTime) * 1000.0);
+
+      NSString *filename = [NSString stringWithFormat:@"%@_%04lu_%06ldms.jpg",
+                            prefix, (unsigned long)index, ms];
+      NSURL *fileURL = [imageDirectory URLByAppendingPathComponent:filename];
+      NSError *writeError = nil;
+      BOOL wrote = [self writeJpegImage:cgImage
+                                  toURL:fileURL
+                                quality:SitewalkExtractedImageJpegQuality
+                                  error:&writeError];
+      CGImageRelease(cgImage);
+
+      if (!wrote) {
+        NSLog(@"[Sitewalk] extractImages: writeJpeg failed at %.2fs: %@",
+              timestamp, writeError.localizedDescription);
+        if (writeError != nil && error != nil && *error == nil) {
+          *error = writeError;
+        }
+        continue;
+      }
+
+      if (![self isReadableJpegAtURL:fileURL width:(int)fw height:(int)fh]) {
+        NSLog(@"[Sitewalk] extractImages: readability check failed at %.2fs (%zu×%zu) → %@",
+              timestamp, fw, fh, filename);
+        [NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
+        continue;
+      }
+
+      [samples addObject:@{
+        @"path":       fileURL.path,
+        @"timestamp":  @(CMTimeGetSeconds(actualTime)),
+        @"width":      @(fw),
+        @"height":     @(fh),
+        @"projection": projection
+      }];
+      NSLog(@"[Sitewalk] extractImages: saved frame %lu at %.2fs (%zu×%zu) → %@",
+            (unsigned long)index + 1, CMTimeGetSeconds(actualTime), fw, fh, filename);
+      index += 1;
+    }
+  }
+
+  NSLog(@"[Sitewalk] extractImages: done — %lu/%lu frames saved",
+        (unsigned long)samples.count, (unsigned long)expectedCount);
+  if (progress != nil) {
+    progress([NSString stringWithFormat:@"Extracted %lu %@ images from video",
+              (unsigned long)samples.count, projection]);
+  }
+  return samples;
+}
+
++ (BOOL)writeJpegImage:(CGImageRef)imageRef
+                 toURL:(NSURL *)url
+               quality:(CGFloat)quality
+                 error:(NSError **)error {
+  CGImageDestinationRef destination = CGImageDestinationCreateWithURL(
+      (__bridge CFURLRef)url,
+      CFSTR("public.jpeg"),
+      1,
+      nil);
+  if (destination == nil) {
+    if (error != nil) {
+      *error = [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
+                                   code:15
+                               userInfo:@{NSLocalizedDescriptionKey: @"Could not create JPEG destination"}];
+    }
+    return NO;
+  }
+  NSDictionary *options = @{
+    (NSString *)kCGImageDestinationLossyCompressionQuality: @(quality),
+    (NSString *)kCGImagePropertyOrientation: @1
+  };
+  CGImageDestinationAddImage(destination, imageRef, (__bridge CFDictionaryRef)options);
+  BOOL ok = CGImageDestinationFinalize(destination);
+  CFRelease(destination);
+  if (!ok) {
+    if (error != nil) {
+      *error = [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
+                                   code:16
+                               userInfo:@{NSLocalizedDescriptionKey: @"Could not finalize JPEG image"}];
+    }
+    return NO;
+  }
+  NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
+  NSNumber *fileSize = attributes[NSFileSize];
+  return fileSize.unsignedIntegerValue >= SitewalkMinimumJpegByteCount;
+}
+
++ (BOOL)isReadableJpegAtURL:(NSURL *)url width:(int)width height:(int)height {
+  CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nil);
+  if (source == nil) {
+    return NO;
+  }
+  NSDictionary *properties = (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(source, 0, nil);
+  CFRelease(source);
+  NSNumber *pixelWidth  = properties[(NSString *)kCGImagePropertyPixelWidth];
+  NSNumber *pixelHeight = properties[(NSString *)kCGImagePropertyPixelHeight];
+  // Accept any non-zero dimensions — the renderer may produce a slightly
+  // different size than requested, but the image is still valid.
+  return pixelWidth.intValue > 0 && pixelHeight.intValue > 0;
+}
+
++ (BOOL)isLikelyBlankImage:(CGImageRef)imageRef red:(int *)red green:(int *)green blue:(int *)blue variance:(double *)variance {
+  if (imageRef == nil) {
+    return YES;
+  }
+
+  const int sampleSize = 16;
+  unsigned char pixels[sampleSize * sampleSize * 4] = {0};
+  CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+  CGContextRef context = CGBitmapContextCreate(
+      pixels,
+      sampleSize,
+      sampleSize,
+      8,
+      sampleSize * 4,
+      colorSpace,
+      kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+  CGColorSpaceRelease(colorSpace);
+  if (context == nil) {
+    return NO;
+  }
+
+  CGContextSetInterpolationQuality(context, kCGInterpolationLow);
+  CGContextDrawImage(context, CGRectMake(0, 0, sampleSize, sampleSize), imageRef);
+  CGContextRelease(context);
+
+  double sumR = 0;
+  double sumG = 0;
+  double sumB = 0;
+  double sumLuma = 0;
+  double sumLumaSq = 0;
+  const int count = sampleSize * sampleSize;
+  for (int i = 0; i < count; i++) {
+    const int offset = i * 4;
+    const double r = pixels[offset + 0];
+    const double g = pixels[offset + 1];
+    const double b = pixels[offset + 2];
+    const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    sumR += r;
+    sumG += g;
+    sumB += b;
+    sumLuma += luma;
+    sumLumaSq += luma * luma;
+  }
+
+  const double mean = sumLuma / count;
+  const double var = MAX(0.0, (sumLumaSq / count) - (mean * mean));
+  if (red != nil)   *red = (int)llround(sumR / count);
+  if (green != nil) *green = (int)llround(sumG / count);
+  if (blue != nil)  *blue = (int)llround(sumB / count);
+  if (variance != nil) *variance = var;
+
+  // The SDK's failed offscreen render is a nearly uniform grey texture.
+  // Real indoor/outdoor frames still have meaningful luminance variation at 16x16.
+  return var < 2.0;
 }
 
 + (NSArray<NSDictionary *> *)normalizedCoordinates:(NSArray<NSDictionary *> *)samples {
@@ -579,6 +1101,158 @@ static const double SitewalkSingleFisheyeMinLongSide = 2500.0;
   }
   return coordinates;
 }
+
+#if __has_include(<INSCoreMedia/INSCoreMedia.h>)
+// Runs on the main thread (caller must dispatch_sync if not already on main).
+// Returns nil or an empty array on failure; NSLog lines appear in the Xcode console.
++ (nullable NSMutableArray<NSDictionary *> *)extractStitchedImagesFromAsset:(AVAsset *)asset
+                                                                  captureId:(NSString *)captureId
+                                                                       step:(double)step
+                                                             imageDirectory:(NSURL *)imageDirectory
+                                                                   progress:(nullable void(^)(NSString *))progress
+                                                                      error:(NSError **)error {
+  NSURL *videoURL = [asset isKindOfClass:AVURLAsset.class]
+      ? ((AVURLAsset *)asset).URL : nil;
+  if (videoURL == nil) {
+    NSLog(@"[Sitewalk] extractStitched: asset has no URL");
+    return nil;
+  }
+  NSLog(@"[Sitewalk] extractStitched: opening %@", videoURL.lastPathComponent);
+
+  NSArray<AVAssetTrack *> *vTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+  int8_t trackCount = (int8_t)MAX(1, (int)vTracks.count);
+
+  INSVideoFrameExtracter *extracter =
+      [[INSVideoFrameExtracter alloc] initWithURL:videoURL
+                                    mediaFileSize:0
+                                  videoTracksCount:trackCount
+                            reverseVideoTrackOrder:NO];
+  extracter.decoderPreSettingDic = @{kdecoderPreSettingKeyPreferOfficialHwAccel: @YES};
+
+  NSError *openError = [extracter open];
+  if (openError != nil) {
+    NSLog(@"[Sitewalk] extractStitched: open failed: %@", openError.localizedDescription);
+    if (error != nil) *error = openError;
+    return nil;
+  }
+  NSLog(@"[Sitewalk] extractStitched: file opened OK, track count=%d", (int)trackCount);
+
+  INSFlatPanoOffscreenRender *renderer =
+      [[INSFlatPanoOffscreenRender alloc] initWithRenderWidth:SitewalkExtractedPanoImageWidth
+                                                       height:SitewalkExtractedPanoImageHeight];
+  renderer.enableFingerSliding = NO;
+  renderer.cropEdgeInset = UIEdgeInsetsZero;
+  renderer.outputPixelFormat = INSPixelFormatTypeBGRA;
+  // Do NOT set renderer.render.cameraType — the SDK auto-detects the model from
+  // the INSPlayerImage metadata embedded in the video. Setting it to a generic
+  // string like "Insta360" overrides the correct model-specific stitch parameters
+  // and causes the renderer to produce blank grey output.
+  NSLog(@"[Sitewalk] extractStitched: renderer created (%d×%d)",
+        SitewalkExtractedPanoImageWidth, SitewalkExtractedPanoImageHeight);
+
+  const double duration = CMTimeGetSeconds(asset.duration);
+  NSMutableArray<NSDictionary *> *samples = [NSMutableArray array];
+  NSUInteger index = 0;
+
+  for (double timestamp = 0.0; timestamp <= duration + 0.001; timestamp += step) {
+    @autoreleasepool {
+      double ms = timestamp * 1000.0;
+      NSError *seekError = [extracter seek:ms accurate:YES];
+      if (seekError != nil) {
+        NSLog(@"[Sitewalk] extractStitched: seek %.0fms failed: %@", ms, seekError.localizedDescription);
+        if (error != nil && *error == nil) *error = seekError;
+        continue;
+      }
+
+      NSError *frameError = nil;
+      INSPlayerImage *playerImage = [extracter nextFrame:&frameError];
+      if (playerImage == nil) {
+        NSLog(@"[Sitewalk] extractStitched: nextFrame at %.0fms failed: %@", ms, frameError.localizedDescription);
+        if (frameError != nil && error != nil && *error == nil) *error = frameError;
+        continue;
+      }
+
+      [renderer setRenderPlayerImage:playerImage];
+
+      // Let the SDK's display-link driven render pass run before readback.
+      // Do not call singleMinimumResourceRender here: on device this SDK tears
+      // down render resources after that call, producing grey frames and
+      // occasional EXC_BAD_ACCESS on later frames.
+      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
+      UIImage *rawRendered = [renderer renderToImage];
+      if (rawRendered == nil || rawRendered.CGImage == nil) {
+        NSLog(@"[Sitewalk] extractStitched: renderToImage returned nil at %.0fms", ms);
+        continue;
+      }
+
+      // Force a synchronous CPU pixel readback so the JPEG encoder sees the
+      // completed render and not whatever state the backing texture is in.
+      UIGraphicsBeginImageContextWithOptions(rawRendered.size, YES, 1.0);
+      [rawRendered drawAtPoint:CGPointZero];
+      UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+      UIGraphicsEndImageContext();
+      if (image == nil || image.CGImage == nil) {
+        NSLog(@"[Sitewalk] extractStitched: CPU readback failed at %.0fms", ms);
+        continue;
+      }
+
+      int avgR = 0;
+      int avgG = 0;
+      int avgB = 0;
+      double lumaVariance = 0;
+      if ([self isLikelyBlankImage:image.CGImage
+                               red:&avgR
+                             green:&avgG
+                              blue:&avgB
+                          variance:&lumaVariance]) {
+        NSLog(@"[Sitewalk] extractStitched: skipped blank/grey pano at %.0fms — avg RGB=(%d,%d,%d), luma variance=%.2f",
+              ms, avgR, avgG, avgB, lumaVariance);
+        if (error != nil && *error == nil) {
+          *error = [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
+                                       code:17
+                                   userInfo:@{NSLocalizedDescriptionKey: @"INSCoreMedia rendered blank grey panorama frames"}];
+        }
+        continue;
+      }
+
+      long ptsMs = llround(playerImage.pts_ms);
+      NSString *filename = [NSString stringWithFormat:@"pano_%04lu_%06ldms.jpg",
+                            (unsigned long)index, ptsMs];
+      NSURL *fileURL = [imageDirectory URLByAppendingPathComponent:filename];
+      NSError *writeError = nil;
+      if (![self writeJpegImage:image.CGImage
+                          toURL:fileURL
+                        quality:SitewalkExtractedImageJpegQuality
+                          error:&writeError]) {
+        NSLog(@"[Sitewalk] extractStitched: writeJpeg failed at %.0fms: %@", ms, writeError.localizedDescription);
+        if (writeError != nil && error != nil && *error == nil) *error = writeError;
+        continue;
+      }
+      if (![self isReadableJpegAtURL:fileURL
+                               width:SitewalkExtractedPanoImageWidth
+                              height:SitewalkExtractedPanoImageHeight]) {
+        NSLog(@"[Sitewalk] extractStitched: readability check failed at %.0fms", ms);
+        [NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
+        continue;
+      }
+
+      [samples addObject:@{
+        @"path":       fileURL.path,
+        @"timestamp":  @(playerImage.pts_ms / 1000.0),
+        @"width":      @(SitewalkExtractedPanoImageWidth),
+        @"height":     @(SitewalkExtractedPanoImageHeight),
+        @"projection": @"equirectangular"
+      }];
+      NSLog(@"[Sitewalk] extractStitched: saved pano %lu at %.0fms — avg RGB=(%d,%d,%d), luma variance=%.2f → %@",
+            (unsigned long)index + 1, ms, avgR, avgG, avgB, lumaVariance, filename);
+      index += 1;
+    }
+  }
+  [extracter close];
+  NSLog(@"[Sitewalk] extractStitched: done — %lu frames", (unsigned long)samples.count);
+  return samples;
+}
+#endif
 
 + (double)trajectoryDistance:(NSArray<NSDictionary *> *)samples {
   double total = 0.0;

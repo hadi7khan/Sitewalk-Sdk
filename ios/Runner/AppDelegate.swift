@@ -812,12 +812,31 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
       shareURLs.append(URL(fileURLWithPath: candidateVideoPath))
     }
 
+    for imagePath in imagePathsFromMetadata() where FileManager.default.fileExists(atPath: imagePath) {
+      shareURLs.append(URL(fileURLWithPath: imagePath))
+    }
+
     guard !shareURLs.isEmpty else {
-      result(FlutterError(code: "NO_EXPORT_FILES", message: "No trajectory JSON or downloaded video file was found", details: nil))
+      result(FlutterError(code: "NO_EXPORT_FILES", message: "No trajectory JSON, downloaded video, or extracted image file was found", details: nil))
       return
     }
 
-    let activity = UIActivityViewController(activityItems: shareURLs, applicationActivities: nil)
+    // Compute total size so the user knows if Mail will reject the attachments.
+    // Insta360 X5 videos are typically 2–8 GB; email providers cap attachments at 20–25 MB.
+    let totalBytes = shareURLs.reduce(0) { sum, url in
+      let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+      return sum + ((attrs?[.size] as? Int) ?? 0)
+    }
+    let emailFriendly = totalBytes < 20 * 1024 * 1024  // < 20 MB
+    var activityItems: [Any] = shareURLs
+    if !emailFriendly {
+      // Prepend a plain-text note so the user sees it in any sharing destination.
+      let sizeMB = totalBytes / (1024 * 1024)
+      let note = "Sitewalk capture (\(sizeMB) MB total). The video and 360° images are too large for email — use AirDrop, Files, or a cloud service instead. The trajectory JSON is small enough for email on its own."
+      activityItems.insert(note, at: 0)
+    }
+
+    let activity = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
     if let popover = activity.popoverPresentationController {
       popover.sourceView = presenter.view
       popover.sourceRect = CGRect(
@@ -906,6 +925,13 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
     ]
     if let videoPath = metadata["videoPath"] as? String, !videoPath.isEmpty {
       payload["videoPath"] = videoPath
+    }
+    let imagePaths = imagePathsFromMetadata()
+    if !imagePaths.isEmpty {
+      payload["imagePaths"] = imagePaths
+    }
+    if let imageSamples = metadata["imageSamples"] as? [[String: Any]], !imageSamples.isEmpty {
+      payload["imageSamples"] = imageSamples
     }
     if !metadata.isEmpty {
       payload["metadata"] = metadata
@@ -1036,6 +1062,27 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
     if let metadata = payload["metadata"] as? [String: Any] {
       self.metadata = metadata
     }
+    if let imagePaths = payload["imagePaths"] as? [String], !imagePaths.isEmpty {
+      self.metadata["imagePaths"] = imagePaths
+    }
+    if let imageSamples = payload["imageSamples"] as? [[String: Any]], !imageSamples.isEmpty {
+      self.metadata["imageSamples"] = imageSamples
+    }
+  }
+
+  private func imagePathsFromMetadata() -> [String] {
+    if let paths = metadata["imagePaths"] as? [String] {
+      return paths.filter { !$0.isEmpty }
+    }
+    if let samples = metadata["imageSamples"] as? [[String: Any]] {
+      return samples.compactMap { sample in
+        guard let path = sample["path"] as? String, !path.isEmpty else {
+          return nil
+        }
+        return path
+      }
+    }
+    return []
   }
 
   private func normalizedCoordinates(_ samples: [[String: Double]]) -> [[String: Double]] {

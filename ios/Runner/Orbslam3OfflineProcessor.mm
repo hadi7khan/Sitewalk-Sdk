@@ -113,6 +113,105 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
 #endif
 }
 
+- (void)preloadVocabularyAsync:(nullable void(^)(BOOL ready, NSError *_Nullable error))completion {
+#if defined(SITEWALK_ORBSLAM3_AVAILABLE)
+  NSString *vocabPath    = [self.class resolveResourcePath:nil filename:@"ORBvoc"             extension:@"txt"];
+  NSString *settingsPath = [self.class resolveResourcePath:nil filename:@"insta360_x5_fisheye" extension:@"yaml"];
+
+  if (!vocabPath || ![[NSFileManager defaultManager] fileExistsAtPath:vocabPath] ||
+      !settingsPath || ![[NSFileManager defaultManager] fileExistsAtPath:settingsPath]) {
+    if (completion) {
+      completion(NO, [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
+                                         code:6
+                                     userInfo:@{NSLocalizedDescriptionKey:
+                                       @"ORBvoc.txt or insta360_x5_fisheye.yaml not found in bundle"}]);
+    }
+    return;
+  }
+
+  // Reuse if paths already match — vocabulary is already in memory.
+  if (_cachedSession && _cachedSession->is_open() &&
+      [_cachedVocabularyPath isEqualToString:vocabPath] &&
+      [_cachedSettingsPath   isEqualToString:settingsPath]) {
+    if (completion) completion(YES, nil);
+    return;
+  }
+
+  NSString *localVocab    = vocabPath;
+  NSString *localSettings = settingsPath;
+
+  // ORBvoc.txt loads consume several minutes on a 512 KB GCD stack.
+  // Use an NSThread with 8 MB stack to match the offline processing path.
+  NSThread *thread = [[NSThread alloc] initWithBlock:^{
+    sitewalk_orbslam3_ios::RunOptions options;
+    options.vocabularyPath = localVocab.UTF8String ?: "";
+    options.settingsPath   = localSettings.UTF8String ?: "";
+    options.fps = 10.0;
+
+    auto session = std::make_unique<sitewalk_orbslam3_ios::MonocularSession>(options);
+    if (!session->is_open()) {
+      NSString *msg = [NSString stringWithUTF8String:session->error_message().c_str()];
+      if (completion) {
+        completion(NO, [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
+                                           code:9
+                                       userInfo:@{NSLocalizedDescriptionKey: msg ?: @"Failed to open ORB-SLAM3 session"}]);
+      }
+      return;
+    }
+
+    _cachedSession         = std::move(session);
+    _cachedVocabularyPath  = localVocab;
+    _cachedSettingsPath    = localSettings;
+
+    if (completion) completion(YES, nil);
+  }];
+  thread.stackSize        = 8 * 1024 * 1024;
+  thread.qualityOfService = NSQualityOfServiceUtility;
+  [thread start];
+#else
+  if (completion) {
+    completion(NO, [NSError errorWithDomain:SitewalkOrbslam3ErrorDomain
+                                       code:4
+                                   userInfo:@{NSLocalizedDescriptionKey: [self.class backendStatus]}]);
+  }
+#endif
+}
+
+- (void)resetForNewCapture {
+#if defined(SITEWALK_ORBSLAM3_AVAILABLE)
+  if (_cachedSession && _cachedSession->is_open()) {
+    _cachedSession->reset();
+  }
+#endif
+}
+
+- (BOOL)trackFrameData:(const unsigned char *)data
+                 width:(int)width
+                height:(int)height
+                stride:(int)stride
+             timestamp:(NSTimeInterval)timestamp
+                    tx:(nullable double *)tx
+                    ty:(nullable double *)ty
+                    tz:(nullable double *)tz
+                    qx:(nullable double *)qx
+                    qy:(nullable double *)qy
+                    qz:(nullable double *)qz
+                    qw:(nullable double *)qw {
+#if defined(SITEWALK_ORBSLAM3_AVAILABLE)
+  if (!_cachedSession || !_cachedSession->is_open()) return NO;
+  sitewalk_orbslam3_ios::PoseSample pose;
+  bool tracked = _cachedSession->track_monochrome_frame(
+      data, width, height, stride, timestamp, &pose);
+  if (tracked) {
+    if (tx) *tx = pose.tx; if (ty) *ty = pose.ty; if (tz) *tz = pose.tz;
+    if (qx) *qx = pose.qx; if (qy) *qy = pose.qy; if (qz) *qz = pose.qz; if (qw) *qw = pose.qw;
+  }
+  return tracked ? YES : NO;
+#else
+  return NO;
+#endif
+}
+
 + (BOOL)isBackendAvailable {
 #if defined(SITEWALK_ORBSLAM3_AVAILABLE)
   return sitewalk_orbslam3_ios::backend_available() ? YES : NO;

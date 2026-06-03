@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:sitewalk/src/features/trajectory_path_preview.dart';
@@ -21,14 +20,15 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
   bool _isStartingRecording = false;
   bool _hasLastVideo = false;
   bool _isPreparingPreview = false;
-  bool _isTrajectoryActive = false;
   bool _hasLastTrajectory = false;
+  bool _vocabReady = false;
+  bool _vocabLoading = false;
+  bool _pendingRecordStart = false;
   String _connectionStatus = 'Disconnected';
   String _batteryLevel = 'Unknown';
   String _storageInfo = 'Unknown';
   String _currentMode = 'Photo';
   String _trajectoryStatus = 'Idle';
-  String? _activeCaptureId;
   Map<String, dynamic>? _lastTrajectory;
   Timer? _connectionTimeout;
 
@@ -121,7 +121,6 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
           break;
         case 'onTrajectoryStarted':
           setState(() {
-            _isTrajectoryActive = true;
             final arguments = call.arguments;
             if (arguments is Map && arguments['status'] != null) {
               _trajectoryStatus = arguments['status'].toString();
@@ -151,7 +150,6 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
           break;
         case 'onTrajectoryError':
           setState(() {
-            _isTrajectoryActive = false;
             _trajectoryStatus = 'Unavailable';
           });
           _showSnackBar('Trajectory error: ${call.arguments}');
@@ -181,6 +179,21 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
             _isPreparingPreview = false;
           });
           _showSnackBar('Preview failed: ${call.arguments}');
+          break;
+        case 'onVocabLoadStatus':
+          final status = call.arguments?.toString() ?? '';
+          setState(() {
+            _vocabLoading = status == 'loading';
+            _vocabReady = status == 'ready';
+            if (_vocabLoading) _trajectoryStatus = 'Preparing SLAM engine...';
+            if (_vocabReady && _trajectoryStatus == 'Preparing SLAM engine...') {
+              _trajectoryStatus = 'Ready';
+            }
+          });
+          if (_vocabReady && _pendingRecordStart) {
+            _pendingRecordStart = false;
+            await _proceedToLiveSlam();
+          }
           break;
       }
     });
@@ -239,134 +252,84 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
       return;
     }
 
+    if (_vocabLoading) {
+      // Vocab still loading — queue the start and show a waiting indicator.
+      setState(() {
+        _pendingRecordStart = true;
+        _trajectoryStatus = 'Loading SLAM engine...';
+      });
+      return;
+    }
+
+    await _proceedToLiveSlam();
+  }
+
+  Future<void> _proceedToLiveSlam() async {
+    final captureId = DateTime.now().toUtc().toIso8601String();
     setState(() {
       _isStartingRecording = true;
       _currentMode = 'Video';
-      _trajectoryStatus = 'Starting...';
+      _trajectoryStatus = 'Starting walk...';
     });
 
     try {
-      await _startTrajectorySession();
-      final result = await platform.invokeMethod('startRecording');
-      if (result == true) {
-        _showSnackBar('Starting recording...');
-      }
+      await _invokeCameraMethod(
+        'startLiveSlamSession',
+        {'captureId': captureId},
+        const Duration(seconds: 15),
+      );
+      setState(() {
+        _isRecording = true;
+        _isStartingRecording = false;
+      });
     } on PlatformException catch (e) {
       setState(() {
         _isStartingRecording = false;
-        _isTrajectoryActive = false;
         _trajectoryStatus = 'Idle';
       });
-      _showSnackBar('Failed to start recording: ${e.message}');
+      _showSnackBar('Failed to start walk: ${e.message}');
+    } on TimeoutException {
+      setState(() {
+        _isStartingRecording = false;
+        _trajectoryStatus = 'Idle';
+      });
+      _showSnackBar('Start walk timed out');
     }
   }
 
   Future<void> _stopRecording() async {
-    if (!_isConnected) {
-      _showSnackBar('Camera not connected');
+    if (!_isConnected && !_isRecording) {
+      _showSnackBar('No walk in progress');
       return;
     }
 
+    setState(() {
+      _trajectoryStatus = 'Stopping walk...';
+    });
+
     try {
-      setState(() {
-        _trajectoryStatus = 'Stopping recording...';
-      });
-      await _invokeCameraMethod('stopRecording');
-      setState(() {
-        _trajectoryStatus = 'Preparing video...';
-      });
-      await _invokeCameraMethod(
-        'closeLivePreview',
+      final result = await _invokeCameraMethod(
+        'stopLiveSlamSession',
         null,
-        const Duration(seconds: 10),
+        const Duration(seconds: 60),
       );
-      String? videoPath;
-      try {
-        setState(() {
-          _trajectoryStatus = 'Preparing video download...';
-        });
-        await Future<void>.delayed(const Duration(seconds: 2));
-        final downloadedPath = await _invokeCameraMethod<String>(
-          'downloadLastVideo',
-          {if (_activeCaptureId != null) 'captureId': _activeCaptureId},
-          const Duration(minutes: 5),
-        );
-        videoPath = downloadedPath?.toString();
-        if (videoPath != null && videoPath.isNotEmpty) {
-          setState(() {
-            _hasLastVideo = true;
-          });
-        }
-      } on PlatformException catch (e) {
-        _showSnackBar('Recorded video is not local yet: ${e.message}');
-      } on TimeoutException {
-        _showSnackBar('Recorded video download timed out');
-      }
-      await _stopTrajectorySession(videoPath: videoPath);
-    } on PlatformException catch (e) {
-      _showSnackBar('Failed to stop recording: ${e.message}');
-      await _stopTrajectorySession();
-    } on TimeoutException {
-      _showSnackBar('Stop recording timed out');
+      _setLastTrajectory(result);
       setState(() {
-        _trajectoryStatus = 'Stop timed out';
-      });
-      await _stopTrajectorySession();
-    }
-  }
-
-  Future<void> _startTrajectorySession() async {
-    final captureId = DateTime.now().toUtc().toIso8601String();
-    _activeCaptureId = captureId;
-    final source = defaultTargetPlatform == TargetPlatform.iOS
-        ? 'orbslam3'
-        : 'orbslam3';
-
-    try {
-      await platform.invokeMethod('startTrajectorySession', {
-        'captureId': captureId,
-        'source': source,
+        _isRecording = false;
+        _isStartingRecording = false;
       });
     } on PlatformException catch (e) {
       setState(() {
-        _isTrajectoryActive = false;
-        _trajectoryStatus = 'Unavailable';
-      });
-      _activeCaptureId = null;
-      _showSnackBar('Recording without trajectory: ${e.message}');
-    }
-  }
-
-  Future<void> _stopTrajectorySession({String? videoPath}) async {
-    if (!_isTrajectoryActive && (videoPath == null || videoPath.isEmpty)) {
-      return;
-    }
-
-    try {
-      if (videoPath != null && videoPath.isNotEmpty) {
-        setState(() {
-          _trajectoryStatus = 'Processing video...';
-        });
-      }
-      final trajectory = await _invokeCameraMethod('stopTrajectorySession', {
-        if (videoPath != null && videoPath.isNotEmpty) 'videoPath': videoPath,
-      }, const Duration(minutes: 5));
-      _setLastTrajectory(trajectory);
-      _activeCaptureId = null;
-    } on PlatformException catch (e) {
-      setState(() {
-        _isTrajectoryActive = false;
+        _isRecording = false;
         _trajectoryStatus = 'Stop failed';
       });
-      _activeCaptureId = null;
-      _showSnackBar('Failed to stop trajectory: ${e.message}');
+      _showSnackBar('Failed to stop walk: ${e.message}');
     } on TimeoutException {
       setState(() {
-        _isTrajectoryActive = false;
-        _trajectoryStatus = 'Processing timed out';
+        _isRecording = false;
+        _trajectoryStatus = 'Stop timed out';
       });
-      _activeCaptureId = null;
-      _showSnackBar('Trajectory processing timed out');
+      _showSnackBar('Stop walk timed out');
     }
   }
 
@@ -408,7 +371,6 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
 
     setState(() {
       _lastTrajectory = Map<String, dynamic>.from(value);
-      _isTrajectoryActive = false;
       final samples = (_lastTrajectory?['trajectory'] as List?)?.length ?? 0;
       final source = _lastTrajectory?['source']?.toString() ?? 'unknown';
       final videoPath = _lastTrajectory?['videoPath']?.toString();
@@ -684,16 +646,20 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
 
               const SizedBox(height: 16),
 
-              // Video Recording Button
+              // Walk Button (live SLAM)
               if (!_isRecording)
                 ElevatedButton.icon(
                   onPressed: _isConnected && !_isStartingRecording
                       ? _startRecording
                       : null,
-                  icon: const Icon(Icons.fiber_manual_record, size: 32),
+                  icon: const Icon(Icons.directions_walk, size: 32),
                   label: Text(
-                    _isStartingRecording ? 'Starting...' : 'Start Recording',
-                    style: TextStyle(fontSize: 18),
+                    _isStartingRecording
+                        ? 'Starting...'
+                        : (_pendingRecordStart
+                            ? 'Loading SLAM...'
+                            : 'Start Walk'),
+                    style: const TextStyle(fontSize: 18),
                   ),
                   style: ElevatedButton.styleFrom(
                     padding: const EdgeInsets.all(20),
@@ -705,7 +671,7 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
                   onPressed: _stopRecording,
                   icon: const Icon(Icons.stop, size: 32),
                   label: const Text(
-                    'Stop Recording',
+                    'Stop Walk',
                     style: TextStyle(fontSize: 18),
                   ),
                   style: ElevatedButton.styleFrom(

@@ -10,6 +10,7 @@
 		0C15FD9F7CAA205D4915E6C6 /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = DDA3ADE499E6CA918C7E5361 /* Pods_Runner.framework */; };
 		1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */; };
 		A10000000000000000000001 /* Orbslam3OfflineProcessor.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000003 /* Orbslam3OfflineProcessor.mm */; };
+		A10000000000000000000010 /* Orbslam3LiveProcessor.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000011 /* Orbslam3LiveProcessor.mm */; };
 		A10000000000000000000005 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000004 /* AVFoundation.framework */; };
 		A10000000000000000000006 /* insta360_perspective_monocular.yaml in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000007 /* insta360_perspective_monocular.yaml */; };
 		A1000000000000000000000E /* insta360_x5_fisheye.yaml in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000000F /* insta360_x5_fisheye.yaml */; };
@@ -54,6 +55,8 @@
 		1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = GeneratedPluginRegistrant.m; sourceTree = "<group>"; };
 		A10000000000000000000002 /* Orbslam3OfflineProcessor.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Orbslam3OfflineProcessor.h; sourceTree = "<group>"; };
 		A10000000000000000000003 /* Orbslam3OfflineProcessor.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = Orbslam3OfflineProcessor.mm; sourceTree = "<group>"; };
+		A10000000000000000000011 /* Orbslam3LiveProcessor.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = Orbslam3LiveProcessor.mm; sourceTree = "<group>"; };
+		A10000000000000000000012 /* Orbslam3LiveProcessor.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Orbslam3LiveProcessor.h; sourceTree = "<group>"; };
 		A10000000000000000000004 /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		A10000000000000000000007 /* insta360_perspective_monocular.yaml */ = {isa = PBXFileReference; lastKnownFileType = text.yaml; name = insta360_perspective_monocular.yaml; path = ../Orbslam3/Config/insta360_perspective_monocular.yaml; sourceTree = "<group>"; };
 		A1000000000000000000000F /* insta360_x5_fisheye.yaml */ = {isa = PBXFileReference; lastKnownFileType = text.yaml; name = insta360_x5_fisheye.yaml; path = ../Orbslam3/Config/insta360_x5_fisheye.yaml; sourceTree = "<group>"; };
@@ -172,6 +175,8 @@
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				A10000000000000000000002 /* Orbslam3OfflineProcessor.h */,
 				A10000000000000000000003 /* Orbslam3OfflineProcessor.mm */,
+				A10000000000000000000012 /* Orbslam3LiveProcessor.h */,
+				A10000000000000000000011 /* Orbslam3LiveProcessor.mm */,
 				A10000000000000000000007 /* insta360_perspective_monocular.yaml */,
 				A1000000000000000000000F /* insta360_x5_fisheye.yaml */,
 				A1000000000000000000000D /* ORBvoc.txt */,
@@ -426,6 +431,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000001 /* Orbslam3OfflineProcessor.mm in Sources */,
+				A10000000000000000000010 /* Orbslam3LiveProcessor.mm in Sources */,
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 			);

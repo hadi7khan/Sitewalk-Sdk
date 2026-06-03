@@ -122,6 +122,10 @@ final class Insta360CameraController {
       previewLastVideo(result)
     case "openLivePreview", "closeLivePreview":
       result(true)
+    case "startLiveSlamSession":
+      trajectoryController.startLiveSlamSession(call.arguments as? [String: Any], result: result)
+    case "stopLiveSlamSession":
+      trajectoryController.stopLiveSlamSession(result: result)
     case "startTrajectorySession":
       trajectoryController.start(call.arguments as? [String: Any], result: result)
     case "stopTrajectorySession":
@@ -178,6 +182,7 @@ final class Insta360CameraController {
         self.isConnected = true
         self.notifyFlutter("onCameraConnected", nil)
         self.updateCameraInfo()
+        self.trajectoryController.preloadVocabulary()
       } else if let deadline = self.connectionDeadline, Date() >= deadline {
         timer.invalidate()
         self.isConnected = false
@@ -656,6 +661,8 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
   private let session = ARSession()
   private let offlineQueue = DispatchQueue(label: "sitewalk.orbslam3.ios.offline", qos: .utility)
   private let offlineProcessor = Orbslam3OfflineProcessor()
+  private var liveProcessor: Orbslam3LiveProcessor?
+  private var liveSlamMediaSession: INSCameraMediaSession?
   private var isTracking = false
   private var captureId: String?
   private var source = "arkit"
@@ -851,9 +858,112 @@ final class TrajectoryController: NSObject, ARSessionDelegate {
     result(lastPayload())
   }
 
+  // ── Vocab preload ────────────────────────────────────────────────────────────
+
+  func preloadVocabulary() {
+    notifyFlutter("onVocabLoadStatus", "loading")
+    offlineProcessor.preloadVocabularyAsync { [weak self] ready, error in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        if ready {
+          self.notifyFlutter("onVocabLoadStatus", "ready")
+        } else {
+          let msg = error?.localizedDescription ?? "Unknown error"
+          self.notifyFlutter("onVocabLoadStatus", "error:\(msg)")
+        }
+      }
+    }
+  }
+
+  // ── Live SLAM session ────────────────────────────────────────────────────────
+
+  func startLiveSlamSession(_ arguments: [String: Any]?, result: @escaping FlutterResult) {
+    guard liveSlamMediaSession == nil else {
+      result(FlutterError(code: "LIVE_SLAM_ACTIVE",
+                          message: "A live SLAM session is already running", details: nil))
+      return
+    }
+
+    let captureId  = arguments?["captureId"] as? String ?? "\(Int(Date().timeIntervalSince1970))"
+    let settingsPath = arguments?["settingsPath"] as? String
+
+    // Reset trajectory state for a new capture.
+    self.captureId = captureId
+    source    = "insta360_live"
+    startedAt = Date().timeIntervalSince1970
+    endedAt   = nil
+    exportPath = nil
+    metadata  = [:]
+    points.removeAll()
+    isTracking = true
+
+    // Create the live processor (creates fishEyeOutput + flatPanoOutput internally).
+    let proc = Orbslam3LiveProcessor(channel: channel, processor: offlineProcessor)
+    liveProcessor = proc
+
+    // Create and configure the media session.
+    let mediaSession = INSCameraMediaSession()
+    liveSlamMediaSession = mediaSession
+
+    // Plug outputs.
+    // Note: INSCameraMediaSession API — adjust method names to match your SDK version.
+    mediaSession.plug(proc.fishEyeOutput)
+    mediaSession.plug(proc.flatPanoOutput)
+
+    mediaSession.startRunning { [weak self] error in
+      guard let self else { return }
+      if let error {
+        self.liveProcessor = nil
+        self.liveSlamMediaSession = nil
+        self.isTracking = false
+        DispatchQueue.main.async {
+          result(FlutterError(code: "LIVE_SLAM_START_FAILED",
+                              message: error.localizedDescription, details: nil))
+        }
+        return
+      }
+      proc.start(withCaptureId: captureId, settingsPath: settingsPath)
+      DispatchQueue.main.async { result(true) }
+    }
+  }
+
+  func stopLiveSlamSession(result: @escaping FlutterResult) {
+    guard let proc = liveProcessor else {
+      result(FlutterError(code: "NO_LIVE_SLAM",
+                          message: "No live SLAM session is running", details: nil))
+      return
+    }
+
+    // stop() blocks until all queues drain, then returns the payload.
+    let payloadRaw = proc.stop()
+    liveProcessor = nil
+
+    let mediaSession = liveSlamMediaSession
+    liveSlamMediaSession = nil
+    mediaSession?.stopRunning { _ in }
+
+    // Merge the live payload into TrajectoryController's own state so
+    // getLastTrajectory / exportLastTrajectory / shareLastCapture work unchanged.
+    applyOfflinePayload(payloadRaw)
+    isTracking = false
+    endedAt = Date().timeIntervalSince1970
+
+    var payload = lastPayload()
+    export(payload)
+    payload = lastPayload()
+    notifyFlutter("onTrajectoryStopped", payload)
+    result(payload)
+  }
+
+  // ── Cleanup ──────────────────────────────────────────────────────────────────
+
   func cleanup() {
     isTracking = false
     session.pause()
+    liveProcessor?.stop()
+    liveProcessor = nil
+    liveSlamMediaSession?.stopRunning { _ in }
+    liveSlamMediaSession = nil
     offlineProcessor.shutdown()
   }
 
@@ -1177,6 +1287,7 @@ final class Insta360CameraController {
     switch call.method {
     case "connectCamera", "disconnectCamera", "takePicture", "startRecording", "stopRecording",
          "switchMode", "getCameraInfo", "previewLastVideo", "openLivePreview", "closeLivePreview",
+         "startLiveSlamSession", "stopLiveSlamSession",
          "getLastTrajectory", "exportLastTrajectory", "shareLastCapture", "stopTrajectorySession", "downloadLastVideo":
       result(FlutterError(
         code: "INSTA360_SDK_MISSING",

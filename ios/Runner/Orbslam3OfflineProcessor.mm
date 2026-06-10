@@ -1254,30 +1254,115 @@ static const BOOL SitewalkEnableExperimentalOffscreenExtraction = NO;
 }
 
 + (NSArray<NSDictionary *> *)normalizedCoordinates:(NSArray<NSDictionary *> *)samples {
-  double minX = DBL_MAX;
-  double maxX = -DBL_MAX;
-  double minY = DBL_MAX;
-  double maxY = -DBL_MAX;
+  if (samples.count == 0) return @[];
 
-  for (NSDictionary *sample in samples) {
-    double x = [sample[@"tx"] doubleValue];
-    double y = [sample[@"tz"] doubleValue];
-    minX = MIN(minX, x);
-    maxX = MAX(maxX, x);
-    minY = MIN(minY, y);
-    maxY = MAX(maxY, y);
+  NSUInteger n = samples.count;
+
+  // Compute centroid.
+  double sumX = 0, sumY = 0, sumZ = 0;
+  for (NSDictionary *s in samples) {
+    sumX += [s[@"tx"] doubleValue];
+    sumY += [s[@"ty"] doubleValue];
+    sumZ += [s[@"tz"] doubleValue];
+  }
+  double mX = sumX / n, mY = sumY / n, mZ = sumZ / n;
+
+  // 3×3 covariance matrix (upper triangle, symmetric).
+  double c00=0, c01=0, c02=0, c11=0, c12=0, c22=0;
+  for (NSDictionary *s in samples) {
+    double dx = [s[@"tx"] doubleValue] - mX;
+    double dy = [s[@"ty"] doubleValue] - mY;
+    double dz = [s[@"tz"] doubleValue] - mZ;
+    c00 += dx*dx; c01 += dx*dy; c02 += dx*dz;
+    c11 += dy*dy; c12 += dy*dz; c22 += dz*dz;
   }
 
-  double span = MAX(MAX(maxX - minX, maxY - minY), 0.001);
-  NSMutableArray<NSDictionary *> *coordinates = [NSMutableArray arrayWithCapacity:samples.count];
-  for (NSDictionary *sample in samples) {
-    double x = ([sample[@"tx"] doubleValue] - minX) / span;
-    double y = 1.0 - (([sample[@"tz"] doubleValue] - minY) / span);
+  // Power iteration → PC1 (direction of maximum variance).
+  double p1x=1, p1y=0, p1z=0;
+  for (int i = 0; i < 30; i++) {
+    double qx = c00*p1x + c01*p1y + c02*p1z;
+    double qy = c01*p1x + c11*p1y + c12*p1z;
+    double qz = c02*p1x + c12*p1y + c22*p1z;
+    double len = sqrt(qx*qx + qy*qy + qz*qz);
+    if (len < 1e-14) break;
+    p1x = qx/len; p1y = qy/len; p1z = qz/len;
+  }
+
+  // Deflate the covariance matrix to isolate the second eigenspace.
+  double lam1 = p1x*(c00*p1x+c01*p1y+c02*p1z)
+               +p1y*(c01*p1x+c11*p1y+c12*p1z)
+               +p1z*(c02*p1x+c12*p1y+c22*p1z);
+  double d00=c00-lam1*p1x*p1x, d01=c01-lam1*p1x*p1y, d02=c02-lam1*p1x*p1z;
+  double d11=c11-lam1*p1y*p1y, d12=c12-lam1*p1y*p1z, d22=c22-lam1*p1z*p1z;
+
+  // Pick a starting vector for PC2 that isn't parallel to PC1.
+  double p2x, p2y, p2z;
+  if (fabs(p1y) <= fabs(p1x) && fabs(p1y) <= fabs(p1z)) {
+    p2x=0; p2y=1; p2z=0;
+  } else if (fabs(p1x) <= fabs(p1y) && fabs(p1x) <= fabs(p1z)) {
+    p2x=1; p2y=0; p2z=0;
+  } else {
+    p2x=0; p2y=0; p2z=1;
+  }
+  // Orthogonalize against PC1.
+  double dot = p2x*p1x + p2y*p1y + p2z*p1z;
+  p2x -= dot*p1x; p2y -= dot*p1y; p2z -= dot*p1z;
+  double len2 = sqrt(p2x*p2x + p2y*p2y + p2z*p2z);
+  if (len2 > 1e-14) { p2x/=len2; p2y/=len2; p2z/=len2; }
+
+  // Power iteration on deflated matrix → PC2.
+  for (int i = 0; i < 30; i++) {
+    double qx = d00*p2x + d01*p2y + d02*p2z;
+    double qy = d01*p2x + d11*p2y + d12*p2z;
+    double qz = d02*p2x + d12*p2y + d22*p2z;
+    double len = sqrt(qx*qx + qy*qy + qz*qz);
+    if (len < 1e-14) break;
+    p2x = qx/len; p2y = qy/len; p2z = qz/len;
+  }
+
+  // Log PCA variance fractions. PC1+PC2 < 90% means the path has significant
+  // out-of-plane structure (camera tilt, stairs) and the top-down view is lossy.
+  {
+    double lam2 = MAX(0.0, p2x*(d00*p2x+d01*p2y+d02*p2z)
+                         + p2y*(d01*p2x+d11*p2y+d12*p2z)
+                         + p2z*(d02*p2x+d12*p2y+d22*p2z));
+    double traceC = c00 + c11 + c22;
+    if (traceC > 1e-14) {
+      double lam3 = MAX(0.0, traceC - lam1 - lam2);
+      NSLog(@"[SitewalkPCA] variance: PC1=%.1f%% PC2=%.1f%% PC3=%.1f%% (projection=%.1f%%)",
+            100.0*lam1/traceC, 100.0*lam2/traceC, 100.0*lam3/traceC,
+            100.0*(lam1+lam2)/traceC);
+    }
+  }
+
+  // Project every sample onto (PC1, PC2) and collect range.
+  double *projU = (double *)malloc(n * sizeof(double));
+  double *projV = (double *)malloc(n * sizeof(double));
+  double minU= DBL_MAX, maxU=-DBL_MAX, minV= DBL_MAX, maxV=-DBL_MAX;
+  for (NSUInteger i = 0; i < n; i++) {
+    NSDictionary *s = samples[i];
+    double dx = [s[@"tx"] doubleValue] - mX;
+    double dy = [s[@"ty"] doubleValue] - mY;
+    double dz = [s[@"tz"] doubleValue] - mZ;
+    double u = dx*p1x + dy*p1y + dz*p1z;
+    double v = dx*p2x + dy*p2y + dz*p2z;
+    projU[i] = u; projV[i] = v;
+    if (u < minU) minU = u; if (u > maxU) maxU = u;
+    if (v < minV) minV = v; if (v > maxV) maxV = v;
+  }
+
+  double span = MAX(MAX(maxU - minU, maxV - minV), 0.001);
+  NSMutableArray<NSDictionary *> *coordinates = [NSMutableArray arrayWithCapacity:n];
+  for (NSUInteger i = 0; i < n; i++) {
+    double x = (projU[i] - minU) / span;
+    double y = 1.0 - ((projV[i] - minV) / span);
     [coordinates addObject:@{
       @"x": @(MIN(MAX(x, 0.0), 1.0)),
       @"y": @(MIN(MAX(y, 0.0), 1.0))
     }];
   }
+  free(projU);
+  free(projV);
   return coordinates;
 }
 

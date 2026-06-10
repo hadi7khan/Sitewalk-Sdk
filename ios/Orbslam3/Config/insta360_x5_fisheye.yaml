@@ -31,10 +31,10 @@ Camera.fps: 10
 Camera.RGB: 1
 
 # 8 pyramid levels matches the desktop proof configuration that gave correct results.
-ORBextractor.nFeatures: 1500
+ORBextractor.nFeatures: 2000
 ORBextractor.scaleFactor: 1.2
 ORBextractor.nLevels: 8
-ORBextractor.iniThFAST: 20
+ORBextractor.iniThFAST: 10
 ORBextractor.minThFAST: 3
 
 Viewer.KeyFrameSize: 0.05

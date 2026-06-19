@@ -1,0 +1,64 @@
+%YAML:1.0
+---
+File.version: "1.0"
+
+# Insta360 X5 — Android live SLAM input: synthetic equidistant fisheye from equirect.
+#
+# Unlike iOS (raw dual-fisheye via INSCameraFishEyeOutput, KannalaBrandt8),
+# Android only exposes the GPU-stitched equirectangular frame via startExtractMediaFrame.
+#
+# To match iOS's wide-FOV advantage, we remap equirect → 640×640 synthetic equidistant
+# fisheye (110° total FOV) in LiveCameraPreviewActivity.ensureRemapTables():
+#
+#   For each output pixel (u,v):
+#     r   = sqrt((u-cx)² + (v-cy)²)
+#     θ   = r / f_fisheye          (equidistant model: r = f·θ)
+#     ψ   = atan2(v-cy, u-cx)
+#     dir = (sin(θ)·cos(ψ), sin(θ)·sin(ψ), cos(θ))   ← unit sphere direction
+#     lon = atan2(dir.x, dir.z)    ← equirect longitude
+#     lat = asin(dir.y)            ← equirect latitude
+#     src = ((lon/π + 0.5)·W, (0.5 - lat/π)·H)
+#
+# The output is a perfect equidistant fisheye. ORB-SLAM3's KannalaBrandt8 model is:
+#   r_image = fx · (θ + k1·θ³ + k2·θ⁵ + k3·θ⁷ + k4·θ⁹)
+# so a perfect equidistant camera uses k1=k2=k3=k4=0.
+#
+# Half-FOV = 55° → f = 320 / (55° in radians) = 320 / 0.9599 = 333.4
+# At 55° from center: r = 333.4 × 0.9599 = 320 px (image edge)
+#
+# A 160° version was tried first and completely broke tracking (0/146 frames): widening
+# FOV at a fixed 640x640 output lowers f, and therefore feature density EVERYWHERE in the
+# frame, not just at the edges (160° gave f=229.2, well below the old 90° pinhole's f=320).
+# 110° keeps f=333.4 -- slightly denser than the old pinhole -- while still buying ~20° of
+# extra margin per side over it to retain features across a turn.
+Camera.type: "KannalaBrandt8"
+Camera1.fx: 333.4
+Camera1.fy: 333.4
+Camera1.cx: 320.0
+Camera1.cy: 320.0
+Camera1.k1: 0.0
+Camera1.k2: 0.0
+Camera1.k3: 0.0
+Camera1.k4: 0.0
+
+Camera.width: 640
+Camera.height: 640
+Camera.fps: 5
+Camera.RGB: 0
+
+ORBextractor.nFeatures: 2000
+ORBextractor.scaleFactor: 1.2
+ORBextractor.nLevels: 8
+ORBextractor.iniThFAST: 10
+ORBextractor.minThFAST: 3
+
+Viewer.KeyFrameSize: 0.05
+Viewer.KeyFrameLineWidth: 1.0
+Viewer.GraphLineWidth: 0.9
+Viewer.PointSize: 2.0
+Viewer.CameraSize: 0.08
+Viewer.CameraLineWidth: 3.0
+Viewer.ViewpointX: 0.0
+Viewer.ViewpointY: -0.7
+Viewer.ViewpointZ: -1.8
+Viewer.ViewpointF: 500.0

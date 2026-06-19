@@ -1,8 +1,20 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("kotlin-android")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+// Local-machine ORB-SLAM3 checkout path, e.g. `orbslam3.root=/path/to/ORB_SLAM3`
+// in android/local.properties — lets `flutter run` (no -P flags) build the real
+// ORB-SLAM3 backend instead of the availability stub.
+val localProperties = Properties().apply {
+    val localPropertiesFile = rootProject.file("local.properties")
+    if (localPropertiesFile.exists()) {
+        localPropertiesFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -41,7 +53,9 @@ android {
         externalNativeBuild {
             cmake {
                 cppFlags += "-std=c++17"
+                abiFilters += listOf("arm64-v8a")
                 val orbslam3Root = project.findProperty("orbslam3_root")?.toString()
+                    ?: localProperties.getProperty("orbslam3.root")
                 if (!orbslam3Root.isNullOrBlank()) {
                     arguments += "-DORB_SLAM3_ROOT_DIR=$orbslam3Root"
                 }
@@ -79,17 +93,8 @@ flutter {
 }
 
 dependencies {
-    implementation("com.arashivision.sdk:sdkcamera:1.8.2_build_04")
-    implementation("com.arashivision.sdk:sdkmedia:1.8.2_build_04")
+    implementation("com.arashivision.sdk:sdkcamera:1.10.1")
+    implementation("com.arashivision.sdk:sdkmedia:1.10.1")
     implementation("com.google.ar:core:1.45.0")
     implementation("org.opencv:opencv:4.9.0")
-}
-
-configurations.configureEach {
-    resolutionStrategy.eachDependency {
-        if (requested.group == "com.arashivision.sdk" && requested.name == "sdkmedia") {
-            useVersion("1.8.2_build_04")
-            because("Insta360 SDK 1.8.2_build_04 should not resolve the older sdkmedia:1.8.2 artifact.")
-        }
-    }
 }

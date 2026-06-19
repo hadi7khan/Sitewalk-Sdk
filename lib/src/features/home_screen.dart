@@ -276,7 +276,7 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
       await _invokeCameraMethod(
         'startLiveSlamSession',
         {'captureId': captureId},
-        const Duration(seconds: 15),
+        const Duration(seconds: 120),
       );
       setState(() {
         _isRecording = true;

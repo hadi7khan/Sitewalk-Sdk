@@ -1,0 +1,54 @@
+%YAML:1.0
+---
+File.version: "1.0"
+
+# Insta360 X5 — Android live SLAM input.
+#
+# Unlike iOS (which reads the raw dual-fisheye stream via
+# INSCameraFishEyeOutput and crops the left lens for insta360_x5_fisheye.yaml,
+# KannalaBrandt8), the Android SDK only exposes the GPU-stitched
+# equirectangular PLANE_STITCH output via startExtractMediaFrame.
+#
+# Live SLAM input is a proper equirect->perspective remap computed in
+# LiveCameraPreviewActivity.ensureRemapTables():
+#   source: 2048x1024 equirect from startExtractMediaFrame
+#   output: 640x640 perspective image, 90 degree FOV
+#   remap: for each output pixel (u,v), compute perspective direction
+#          (u-cx, v-cy, f), project to sphere, look up equirect coords.
+#          This is geometrically exact — no equirect distortion at the edges.
+#
+#   FOV = 90 deg (half-FOV = 45 deg)
+#   fx = fy = (640/2) / tan(45 deg) = 320
+#   cx = cy = 320.0
+Camera.type: "PinHole"
+Camera1.fx: 320.0
+Camera1.fy: 320.0
+Camera1.cx: 320.0
+Camera1.cy: 320.0
+Camera1.k1: 0.0
+Camera1.k2: 0.0
+Camera1.p1: 0.0
+Camera1.p2: 0.0
+Camera1.k3: 0.0
+
+Camera.width: 640
+Camera.height: 640
+Camera.fps: 5
+Camera.RGB: 0
+
+ORBextractor.nFeatures: 2000
+ORBextractor.scaleFactor: 1.2
+ORBextractor.nLevels: 8
+ORBextractor.iniThFAST: 10
+ORBextractor.minThFAST: 3
+
+Viewer.KeyFrameSize: 0.05
+Viewer.KeyFrameLineWidth: 1.0
+Viewer.GraphLineWidth: 0.9
+Viewer.PointSize: 2.0
+Viewer.CameraSize: 0.08
+Viewer.CameraLineWidth: 3.0
+Viewer.ViewpointX: 0.0
+Viewer.ViewpointY: -0.7
+Viewer.ViewpointZ: -1.8
+Viewer.ViewpointF: 500.0

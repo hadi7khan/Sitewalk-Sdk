@@ -1,5 +1,6 @@
 package com.example.sitewalk
 
+import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -60,6 +61,7 @@ class TrajectoryController(
     private val points = mutableListOf<Map<String, Double>>()
     private var lastExportPath: String? = null
     private var lastMetadata: Map<String, Any?> = emptyMap()
+    private var liveSlamPayload: Map<String, Any?>? = null
 
 
     fun setMethodChannel(channel: MethodChannel) {
@@ -112,6 +114,41 @@ class TrajectoryController(
         }
 
         activeSource = requestedSource
+
+        if (activeSource == "insta360_live") {
+            liveSlamPayload = null
+            val captureId = activeCaptureId ?: System.currentTimeMillis().toString()
+            workerThread = HandlerThread("sitewalk-live-slam-start").apply { start() }
+            workerHandler = Handler(workerThread!!.looper)
+            workerHandler?.post {
+                val started = try {
+                    LiveSlamSession.start(context, captureId, ::notifyFlutter)
+                } catch (error: Throwable) {
+                    Log.e(tag, "Failed to start live SLAM session", error)
+                    false
+                }
+                workerThread?.quitSafely()
+                workerThread = null
+                workerHandler = null
+
+                if (!started) {
+                    mainHandler.post {
+                        result.error("LIVE_SLAM_UNAVAILABLE", "Unable to start the live ORB-SLAM3 session", null)
+                    }
+                    return@post
+                }
+
+                isTracking.set(true)
+                mainHandler.post {
+                    val intent = Intent(context, LiveCameraPreviewActivity::class.java).apply {
+                        if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    result.success(true)
+                }
+            }
+            return
+        }
 
         if (activeSource == "insta360_slam") {
             workerThread = HandlerThread("sitewalk-insta360-slam").apply { start() }
@@ -177,6 +214,31 @@ class TrajectoryController(
                     workerThread?.quitSafely()
                     workerThread = null
                     workerHandler = null
+                }
+            }
+            return
+        }
+
+        if (activeSource == "insta360_live") {
+            notifyFlutter("onTrajectoryPoint", mapOf("status" to "Finishing live SLAM walk..."))
+            val stopThread = HandlerThread("sitewalk-live-slam-stop").apply { start() }
+            Handler(stopThread.looper).post {
+                try {
+                    val payload = LiveSlamSession.stop()
+                    liveSlamPayload = payload
+                    mainHandler.post { LiveCameraPreviewActivity.closeActivePreview() }
+                    val exportedPayload = lastPayload()
+                    exportPayload(exportedPayload)
+                    val finalPayload = lastPayload()
+                    notifyFlutter("onTrajectoryStopped", finalPayload)
+                    mainHandler.post { result.success(finalPayload) }
+                } catch (error: Throwable) {
+                    Log.e(tag, "Live SLAM stop failed", error)
+                    val message = error.message ?: "Live SLAM stop failed"
+                    notifyFlutter("onTrajectoryError", message)
+                    mainHandler.post { result.error("LIVE_SLAM_FAILED", message, null) }
+                } finally {
+                    stopThread.quitSafely()
                 }
             }
             return
@@ -286,6 +348,9 @@ class TrajectoryController(
     fun cleanup() {
         isTracking.set(false)
         workerHandler?.removeCallbacksAndMessages(null)
+        if (LiveSlamSession.isActive()) {
+            LiveSlamSession.stop()
+        }
         cleanupSession()
     }
 
@@ -642,6 +707,12 @@ class TrajectoryController(
     }
 
     private fun lastPayload(): MutableMap<String, Any?> {
+        if (activeSource == "insta360_live") {
+            liveSlamPayload?.let { payload ->
+                return HashMap(payload).apply { this["exportPath"] = lastExportPath }
+            }
+        }
+
         val snapshot = synchronized(points) {
             points.map { HashMap(it) }
         }

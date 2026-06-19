@@ -76,6 +76,16 @@ class MainActivity: FlutterActivity() {
                 "closeLivePreview" -> {
                     cameraController.closeLivePreview(result)
                 }
+                "startLiveSlamSession" -> {
+                    val arguments = call.arguments as? Map<String, Any?> ?: emptyMap()
+                    val mergedArguments = arguments + ("source" to "insta360_live")
+                    cameraController.setSuppressLivePreview(true)
+                    trajectoryController.start(mergedArguments, result)
+                }
+                "stopLiveSlamSession" -> {
+                    cameraController.setSuppressLivePreview(false)
+                    trajectoryController.stop(result)
+                }
                 "startTrajectorySession" -> {
                     val arguments = call.arguments as? Map<String, Any?>
                     cameraController.setSuppressLivePreview(true)

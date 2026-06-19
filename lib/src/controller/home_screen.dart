@@ -186,7 +186,8 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
             _vocabLoading = status == 'loading';
             _vocabReady = status == 'ready';
             if (_vocabLoading) _trajectoryStatus = 'Preparing SLAM engine...';
-            if (_vocabReady && _trajectoryStatus == 'Preparing SLAM engine...') {
+            if (_vocabReady &&
+                _trajectoryStatus == 'Preparing SLAM engine...') {
               _trajectoryStatus = 'Ready';
             }
           });
@@ -273,11 +274,9 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
     });
 
     try {
-      await _invokeCameraMethod(
-        'startLiveSlamSession',
-        {'captureId': captureId},
-        const Duration(seconds: 15),
-      );
+      await _invokeCameraMethod('startLiveSlamSession', {
+        'captureId': captureId,
+      }, const Duration(seconds: 120));
       setState(() {
         _isRecording = true;
         _isStartingRecording = false;
@@ -657,8 +656,8 @@ class _CameraControlScreenState extends State<CameraControlScreen> {
                     _isStartingRecording
                         ? 'Starting...'
                         : (_pendingRecordStart
-                            ? 'Loading SLAM...'
-                            : 'Start Walk'),
+                              ? 'Loading SLAM...'
+                              : 'Start Walk'),
                     style: const TextStyle(fontSize: 18),
                   ),
                   style: ElevatedButton.styleFrom(

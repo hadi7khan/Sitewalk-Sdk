@@ -46,7 +46,6 @@ class LiveSlamProcessor(
         private const val INIT_QUALITY_MIN_DISTANCE = 0.35
         private const val INIT_QUALITY_MIN_CHORD = 0.20
         private const val INIT_QUALITY_MAX_RESET_COUNT = 3
-        private const val MIN_SEGMENT_POSE_COUNT = 20
     }
 
     private val isRunning = AtomicBoolean(false)
@@ -67,6 +66,10 @@ class LiveSlamProcessor(
     private var lastTx = 0.0
     private var lastTy = 0.0
     private var lastTz = 0.0
+    private var lastQx = 0.0
+    private var lastQy = 0.0
+    private var lastQz = 0.0
+    private var lastQw = 1.0
     private var distanceSinceLastImage = 0.0
     private var lastImageCaptureAt = 0.0
 
@@ -75,6 +78,23 @@ class LiveSlamProcessor(
     private var bridgeEventCount = 0
     private var lastMapId = 0L
     private var hasLastMapId = false
+
+    // Bridge transform applied to poses after a genuine SLAM map reset, so the exported
+    // trajectory stays one continuous path instead of being truncated to a single segment.
+    // Aligns position + heading at the splice; does NOT correct scale -- monocular SLAM has
+    // no absolute scale reference across independent maps, so a bridged segment's real-world
+    // distances may come out proportionally wrong relative to the rest of the path.
+    private var bridgeActive = false
+    private var bridgeRotQw = 1.0
+    private var bridgeRotQx = 0.0
+    private var bridgeRotQy = 0.0
+    private var bridgeRotQz = 0.0
+    private var bridgeOffsetTx = 0.0
+    private var bridgeOffsetTy = 0.0
+    private var bridgeOffsetTz = 0.0
+    private var bridgeOriginTx = 0.0
+    private var bridgeOriginTy = 0.0
+    private var bridgeOriginTz = 0.0
 
     private var initQualityResetCount = 0
     private var initQualityAccepted = false
@@ -100,6 +120,7 @@ class LiveSlamProcessor(
         firstTimestamp = 0.0
         hasLastPoint = false
         lastTx = 0.0; lastTy = 0.0; lastTz = 0.0
+        lastQx = 0.0; lastQy = 0.0; lastQz = 0.0; lastQw = 1.0
         distanceSinceLastImage = 0.0
         lastImageCaptureAt = 0.0
         imageIndex = 0
@@ -108,6 +129,10 @@ class LiveSlamProcessor(
         bridgeEventCount = 0
         lastMapId = 0L
         hasLastMapId = false
+        bridgeActive = false
+        bridgeRotQw = 1.0; bridgeRotQx = 0.0; bridgeRotQy = 0.0; bridgeRotQz = 0.0
+        bridgeOffsetTx = 0.0; bridgeOffsetTy = 0.0; bridgeOffsetTz = 0.0
+        bridgeOriginTx = 0.0; bridgeOriginTy = 0.0; bridgeOriginTz = 0.0
         initQualityResetCount = 0
         initQualityAccepted = false
         trajectoryQuality = "initializing"
@@ -192,15 +217,14 @@ class LiveSlamProcessor(
         Log.i(TAG, "walk summary: $tracked/$fed frames tracked (${"%.0f".format(trackPct)}%%), " +
             "$bridgeEventCount bridge event(s), ${trajectory.size} trajectory poses")
 
+        // The trajectory is already one continuous path: handleTracked() bridges every
+        // segment after a map reset onto the end of the previous one (see the bridge
+        // transform there), so there is no "best segment" to select anymore -- using the
+        // full trajectory directly means a reset no longer truncates the exported walk.
         val allTrajectory = trajectory.toList()
-        var selectedSegmentId = 0
-        var mapSegmentCount = 0
-        val rawTrajectory = bestTrajectorySegment(allTrajectory) { id, count ->
-            selectedSegmentId = id
-            mapSegmentCount = count
-        }
+        val mapSegmentCount = allTrajectory.map { it["segment"] as? Int ?: 0 }.distinct().size
         var repairedScaleJumpCount = 0
-        val repairedTrajectory = removeScaleJumps(rawTrajectory) { repairedScaleJumpCount = it }
+        val repairedTrajectory = removeScaleJumps(allTrajectory) { repairedScaleJumpCount = it }
         if (repairedScaleJumpCount > 0) {
             Log.i(TAG, "removeScaleJumps: repaired $repairedScaleJumpCount step(s) -- " +
                 "a real quick turn can look like a scale jump and get flattened here")
@@ -233,7 +257,6 @@ class LiveSlamProcessor(
 
         val endedAt = nowSeconds()
         val totalDistance = trajectoryDistance(repairedTrajectory)
-        val rawDistance = trajectoryDistance(rawTrajectory)
         val allRawDistance = trajectoryDistance(allTrajectory)
 
         if (mapSegmentCount > 1) {
@@ -244,12 +267,11 @@ class LiveSlamProcessor(
             "engine" to "ORB-SLAM3 Android live monocular",
             "poseCount" to repairedTrajectory.size,
             "trajectoryDistance" to totalDistance,
-            "rawTrajectoryDistance" to rawDistance,
             "allRawTrajectoryDistance" to allRawDistance,
             "scaleJumpRepairCount" to repairedScaleJumpCount,
             "trajectoryQuality" to trajectoryQuality,
             "mapSegmentCount" to mapSegmentCount,
-            "selectedMapSegment" to selectedSegmentId,
+            "bridgeEventCount" to bridgeEventCount,
             "allPoseCount" to allTrajectory.size,
             "framesFed" to fed,
             "framesTracked" to tracked,
@@ -300,36 +322,66 @@ class LiveSlamProcessor(
         // than guessing from pose position. A position-based guess (e.g. "pose landed near
         // world origin") cannot tell a real map reset apart from a legitimate relocalization
         // back near a previous position, such as a walk that loops back toward its start.
+        //
+        // Bridge the new map's poses onto the end of the previous segment (align position
+        // + heading at the splice) instead of starting a disconnected segment, so a reset
+        // doesn't truncate the exported path. This does NOT correct scale: monocular SLAM
+        // has no absolute scale reference between independent maps, so the bridged segment's
+        // real-world distances may come out proportionally wrong relative to the rest of the
+        // path. removeScaleJumps (further down the pipeline) can soften an abrupt step at the
+        // splice but cannot fix the segment's overall size -- a known, accepted trade-off in
+        // exchange for never silently dropping part of a walk.
         if (hasLastPoint && hasLastMapId && pose.mapId != lastMapId) {
             bridgeEventCount++
             currentMapSegmentId++
             distanceSinceLastImage = 0.0
-            hasLastPoint = false
             trajectoryQuality = "segmented"
             Log.i(TAG, "SLAM map id changed ($lastMapId -> ${pose.mapId}) after $consecutiveTrackingFailures " +
-                "failures — starting segment $currentMapSegmentId")
+                "failures — bridging onto segment $currentMapSegmentId")
+
+            bridgeOriginTx = pose.tx; bridgeOriginTy = pose.ty; bridgeOriginTz = pose.tz
+            bridgeOffsetTx = lastTx; bridgeOffsetTy = lastTy; bridgeOffsetTz = lastTz
+            val conj = conjugateQuat(pose.qw, pose.qx, pose.qy, pose.qz)
+            val rot = multiplyQuat(lastQw, lastQx, lastQy, lastQz, conj[0], conj[1], conj[2], conj[3])
+            bridgeRotQw = rot[0]; bridgeRotQx = rot[1]; bridgeRotQy = rot[2]; bridgeRotQz = rot[3]
+            bridgeActive = true
         }
         lastMapId = pose.mapId
         hasLastMapId = true
 
         consecutiveTrackingFailures = 0
 
+        var finalTx = pose.tx; var finalTy = pose.ty; var finalTz = pose.tz
+        var finalQw = pose.qw; var finalQx = pose.qx; var finalQy = pose.qy; var finalQz = pose.qz
+        if (bridgeActive) {
+            val dx = pose.tx - bridgeOriginTx
+            val dy = pose.ty - bridgeOriginTy
+            val dz = pose.tz - bridgeOriginTz
+            val rotated = rotateVecByQuat(bridgeRotQw, bridgeRotQx, bridgeRotQy, bridgeRotQz, dx, dy, dz)
+            finalTx = bridgeOffsetTx + rotated[0]
+            finalTy = bridgeOffsetTy + rotated[1]
+            finalTz = bridgeOffsetTz + rotated[2]
+            val quat = multiplyQuat(bridgeRotQw, bridgeRotQx, bridgeRotQy, bridgeRotQz, pose.qw, pose.qx, pose.qy, pose.qz)
+            finalQw = quat[0]; finalQx = quat[1]; finalQy = quat[2]; finalQz = quat[3]
+        }
+
         val point = mutableMapOf<String, Any?>(
-            "tx" to pose.tx, "ty" to pose.ty, "tz" to pose.tz,
-            "qx" to pose.qx, "qy" to pose.qy, "qz" to pose.qz, "qw" to pose.qw,
+            "tx" to finalTx, "ty" to finalTy, "tz" to finalTz,
+            "qx" to finalQx, "qy" to finalQy, "qz" to finalQz, "qw" to finalQw,
             "timestamp" to slamTimestamp,
             "segment" to currentMapSegmentId,
         )
         trajectory += point
 
         if (hasLastPoint) {
-            val dx = pose.tx - lastTx
-            val dy = pose.ty - lastTy
-            val dz = pose.tz - lastTz
+            val dx = finalTx - lastTx
+            val dy = finalTy - lastTy
+            val dz = finalTz - lastTz
             val dist = sqrt(dx * dx + dy * dy + dz * dz)
             if (dist.isFinite()) distanceSinceLastImage += dist
         }
-        lastTx = pose.tx; lastTy = pose.ty; lastTz = pose.tz
+        lastTx = finalTx; lastTy = finalTy; lastTz = finalTz
+        lastQw = finalQw; lastQx = finalQx; lastQy = finalQy; lastQz = finalQz
         hasLastPoint = true
 
         if (!validateLiveInitialization(slamTimestamp)) {
@@ -414,12 +466,17 @@ class LiveSlamProcessor(
         imageIndex = 0
         hasLastPoint = false
         lastTx = 0.0; lastTy = 0.0; lastTz = 0.0
+        lastQx = 0.0; lastQy = 0.0; lastQz = 0.0; lastQw = 1.0
         distanceSinceLastImage = 0.0
         lastImageCaptureAt = 0.0
         consecutiveTrackingFailures = 0
         currentMapSegmentId = 0
         lastMapId = 0L
         hasLastMapId = false
+        bridgeActive = false
+        bridgeRotQw = 1.0; bridgeRotQx = 0.0; bridgeRotQy = 0.0; bridgeRotQz = 0.0
+        bridgeOffsetTx = 0.0; bridgeOffsetTy = 0.0; bridgeOffsetTz = 0.0
+        bridgeOriginTx = 0.0; bridgeOriginTy = 0.0; bridgeOriginTz = 0.0
         trajectoryQuality = "reinitializing"
         pendingImageCapture.set(false)
 
@@ -480,6 +537,38 @@ class LiveSlamProcessor(
 
     private fun frameTimestamp(now: Double): Double =
         if (hasFirstTimestamp) max(0.0, now - firstTimestamp) else 0.0
+}
+
+// ── Quaternion helpers (used by the segment-bridge transform) ────────────────
+
+private fun conjugateQuat(qw: Double, qx: Double, qy: Double, qz: Double): DoubleArray =
+    doubleArrayOf(qw, -qx, -qy, -qz)
+
+/** Hamilton product a ⊗ b, both (w,x,y,z). */
+private fun multiplyQuat(
+    aw: Double, ax: Double, ay: Double, az: Double,
+    bw: Double, bx: Double, by: Double, bz: Double,
+): DoubleArray {
+    val rw = aw * bw - ax * bx - ay * by - az * bz
+    val rx = aw * bx + ax * bw + ay * bz - az * by
+    val ry = aw * by - ax * bz + ay * bw + az * bx
+    val rz = aw * bz + ax * by - ay * bx + az * bw
+    return doubleArrayOf(rw, rx, ry, rz)
+}
+
+/** Rotates vector (vx,vy,vz) by unit quaternion (qw,qx,qy,qz): v' = q ⊗ v ⊗ q⁻¹. */
+private fun rotateVecByQuat(
+    qw: Double, qx: Double, qy: Double, qz: Double,
+    vx: Double, vy: Double, vz: Double,
+): DoubleArray {
+    val pw = -qx * vx - qy * vy - qz * vz
+    val px = qw * vx + qy * vz - qz * vy
+    val py = qw * vy - qx * vz + qz * vx
+    val pz = qw * vz + qx * vy - qy * vx
+    val rx = -pw * qx + px * qw - py * qz + pz * qy
+    val ry = -pw * qy + px * qz + py * qw - pz * qx
+    val rz = -pw * qz - px * qy + py * qx + pz * qw
+    return doubleArrayOf(rx, ry, rz)
 }
 
 // ── Trajectory post-processing (ported from Orbslam3LiveProcessor.mm) ────────
@@ -575,47 +664,6 @@ private fun removeScaleJumps(
     return repaired
 }
 
-private fun bestTrajectorySegment(
-    trajectory: List<MutableMap<String, Any?>>,
-    onSegmentInfo: (selectedSegmentId: Int, segmentCount: Int) -> Unit,
-): List<MutableMap<String, Any?>> {
-    onSegmentInfo(0, 0)
-    if (trajectory.isEmpty()) return emptyList()
-
-    val segments = LinkedHashMap<Int, MutableList<MutableMap<String, Any?>>>()
-    for (point in trajectory) {
-        val key = (point["segment"] as? Int) ?: 0
-        segments.getOrPut(key) { mutableListOf() } += point
-    }
-    onSegmentInfo(0, segments.size)
-    if (segments.size <= 1) return trajectory
-
-    var bestKey = 0
-    var best = emptyList<MutableMap<String, Any?>>()
-    var bestDistance = -1.0
-    for ((key, candidate) in segments) {
-        if (candidate.size < LiveSlamProcessorConstants.MIN_SEGMENT_POSE_COUNT) continue
-        val distance = trajectoryDistance(candidate)
-        if (distance > bestDistance) {
-            bestDistance = distance
-            bestKey = key
-            best = candidate
-        }
-    }
-
-    if (best.isEmpty()) {
-        for ((key, candidate) in segments) {
-            if (candidate.size > best.size) {
-                bestKey = key
-                best = candidate
-            }
-        }
-    }
-
-    onSegmentInfo(bestKey, segments.size)
-    return best
-}
-
 private fun imageSamplesForTrajectorySegment(
     imageSamples: List<Map<String, Any?>>,
     trajectory: List<Map<String, Any?>>,
@@ -689,5 +737,4 @@ private object LiveSlamProcessorConstants {
     const val SCALE_JUMP_WARMUP_POSE_COUNT = 10
     const val SCALE_JUMP_MEDIAN_WINDOW = 30
     const val SCALE_JUMP_RATIO_THRESHOLD = 6.0
-    const val MIN_SEGMENT_POSE_COUNT = 20
 }

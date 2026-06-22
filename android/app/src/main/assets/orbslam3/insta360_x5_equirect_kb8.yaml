@@ -46,10 +46,16 @@ Camera.height: 640
 Camera.fps: 5
 Camera.RGB: 0
 
-ORBextractor.nFeatures: 2000
+# nFeatures raised 2000->3000 and iniThFAST lowered 10->8 to give tracking more margin
+# during fast turns / low-texture moments (observed losing tracking for ~3s mid-walk,
+# enough to trigger a full map reset that discards part of the walk on export).
+# minThFAST left at 3 -- lowering it further risks picking up false corners from the
+# H.264 encode/decode + GPU-stitch compression noise in this pipeline (Android has no
+# access to a clean raw sensor read the way iOS does).
+ORBextractor.nFeatures: 3000
 ORBextractor.scaleFactor: 1.2
 ORBextractor.nLevels: 8
-ORBextractor.iniThFAST: 10
+ORBextractor.iniThFAST: 8
 ORBextractor.minThFAST: 3
 
 Viewer.KeyFrameSize: 0.05
